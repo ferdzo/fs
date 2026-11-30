@@ -7,9 +7,11 @@ import (
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"os"
@@ -184,6 +186,39 @@ func TestIntegrityBadChecksumAndStreamingRejection(t *testing.T) {
 	_ = respBadSHA.Body.Close()
 	if respBadSHA.StatusCode != http.StatusBadRequest || !strings.Contains(string(badSHABody), "<Code>BadDigest</Code>") {
 		t.Fatalf("signed PUT wrong x-amz-checksum-sha256 = (%d, %s), want 400 BadDigest", respBadSHA.StatusCode, string(badSHABody))
+	}
+
+	// 6. Unsigned streaming trailer PUT with incorrect CRC32 trailer -> BadDigest, no new version.
+	wrongCRC := make([]byte, 4)
+	binary.BigEndian.PutUint32(wrongCRC, crc32.ChecksumIEEE([]byte("wrong-payload-for-crc32")))
+	trailerPayload := []byte("unsigned-streaming-body-with-bad-crc")
+	var unsignedChunked bytes.Buffer
+	fmt.Fprintf(&unsignedChunked, "%x\r\n", len(trailerPayload))
+	unsignedChunked.Write(trailerPayload)
+	unsignedChunked.WriteString("\r\n0\r\n")
+	unsignedChunked.WriteString("x-amz-checksum-crc32:" + base64.StdEncoding.EncodeToString(wrongCRC) + "\r\n\r\n")
+
+	trailerReq, err := http.NewRequest(http.MethodPut, ts.endpoint+"/bad-hash/target.bin", bytes.NewReader(unsignedChunked.Bytes()))
+	if err != nil {
+		t.Fatalf("NewRequest unsigned trailer PUT: %v", err)
+	}
+	trailerReq.ContentLength = int64(unsignedChunked.Len())
+	trailerReq.Header.Set("Content-Encoding", "aws-chunked")
+	trailerReq.Header.Set("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+	trailerReq.Header.Set("x-amz-decoded-content-length", strconvItoa64(int64(len(trailerPayload))))
+	trailerReq.Header.Set("x-amz-trailer", "x-amz-checksum-crc32")
+	trailerReq.Header.Set("x-amz-date", time.Now().UTC().Format("20060102T150405Z"))
+	if err := signHTTPRequest(trailerReq, awsCredentials(defaultRootUser, defaultRootPass), "STREAMING-UNSIGNED-PAYLOAD-TRAILER"); err != nil {
+		t.Fatalf("sign unsigned trailer PUT: %v", err)
+	}
+	trailerResp, err := (&http.Client{Timeout: 10 * time.Second}).Do(trailerReq)
+	if err != nil {
+		t.Fatalf("Do unsigned trailer PUT: %v", err)
+	}
+	badTrailerBody, _ := io.ReadAll(trailerResp.Body)
+	_ = trailerResp.Body.Close()
+	if trailerResp.StatusCode != http.StatusBadRequest || !strings.Contains(string(badTrailerBody), "<Code>BadDigest</Code>") {
+		t.Fatalf("unsigned trailer PUT wrong CRC32 = (%d, %s), want 400 BadDigest", trailerResp.StatusCode, string(badTrailerBody))
 	}
 
 	// Verify existing object was never replaced or versioned by rejected uploads.

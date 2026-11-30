@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"fs/utils"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // StreamingAuth carries the SigV4 material needed to verify per-chunk
@@ -89,8 +91,24 @@ var emptyStringSHA256 = hex.EncodeToString(func() []byte {
 //
 // The worker closes the pipe with an error even if a src.Read panics, so a
 // consumer is never stranded; the panic is re-raised for utils.Go to log.
+type signedChunkedReadCloser struct {
+	*io.PipeReader
+	mu       sync.Mutex
+	trailers http.Header
+}
+
+func (r *signedChunkedReadCloser) Trailers() http.Header {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.trailers) == 0 {
+		return nil
+	}
+	return r.trailers.Clone()
+}
+
 func NewSignedChunkedReader(src io.ReadCloser, sa *StreamingAuth) io.ReadCloser {
 	pr, pw := io.Pipe()
+	sr := &signedChunkedReadCloser{PipeReader: pr}
 	utils.Go("signed-chunked-pump", func() {
 		srcClosed := false
 		closeSrc := func() {
@@ -108,18 +126,35 @@ func NewSignedChunkedReader(src io.ReadCloser, sa *StreamingAuth) io.ReadCloser 
 			}
 		}()
 
-		err := pumpSignedChunks(src, pw, sa != nil, sa)
+		trailers, err := pumpSignedChunksWithTrailers(src, pw, sa != nil, sa)
 		if err == nil {
+			if len(trailers) > 0 {
+				canonical, _, _ := splitTrailerSignature(trailers)
+				parsed := make(http.Header, len(canonical))
+				for _, line := range canonical {
+					if name, val, ok := strings.Cut(line, ":"); ok {
+						parsed.Set(strings.TrimSpace(name), strings.TrimSpace(val))
+					}
+				}
+				sr.mu.Lock()
+				sr.trailers = parsed
+				sr.mu.Unlock()
+			}
 			_ = pw.Close()
 		} else {
 			_ = pw.CloseWithError(err)
 		}
 		closeSrc()
 	})
-	return pr
+	return sr
 }
 
 func pumpSignedChunks(src io.Reader, dst io.Writer, verify bool, sa *StreamingAuth) error {
+	_, err := pumpSignedChunksWithTrailers(src, dst, verify, sa)
+	return err
+}
+
+func pumpSignedChunksWithTrailers(src io.Reader, dst io.Writer, verify bool, sa *StreamingAuth) ([]string, error) {
 	reader := bufio.NewReaderSize(src, maxChunkHeaderLength)
 	prevSig := ""
 	if sa != nil {
@@ -130,15 +165,15 @@ func pumpSignedChunks(src io.Reader, dst io.Writer, verify bool, sa *StreamingAu
 	for {
 		headerLine, err := readChunkedLine(reader)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		size, chunkSig, err := parseChunkHeader(headerLine, verify)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if sa != nil && sa.HasDecodedContentLength && size > 0 &&
 			decodedLength+size > sa.DecodedContentLength {
-			return fmt.Errorf("%w: decoded at least %d exceeds declared %d",
+			return nil, fmt.Errorf("%w: decoded at least %d exceeds declared %d",
 				ErrDecodedContentLengthMismatch, decodedLength+size, sa.DecodedContentLength)
 		}
 
@@ -146,25 +181,25 @@ func pumpSignedChunks(src io.Reader, dst io.Writer, verify bool, sa *StreamingAu
 		if size > 0 {
 			payload = make([]byte, size)
 			if _, err := io.ReadFull(reader, payload); err != nil {
-				return fmt.Errorf("truncated chunk payload: %w", err)
+				return nil, fmt.Errorf("truncated chunk payload: %w", err)
 			}
 			crlf := make([]byte, 2)
 			if _, err := io.ReadFull(reader, crlf); err != nil || crlf[0] != '\r' || crlf[1] != '\n' {
-				return errors.New("malformed chunk terminator")
+				return nil, errors.New("malformed chunk terminator")
 			}
 		}
 
 		if sa != nil && size > 0 {
 			sig := computeChunkSignature(sa, prevSig, payload)
 			if !equalSignature(sig, chunkSig) {
-				return fmt.Errorf("%w: expected %s got %s", ErrChunkSignatureMismatch, sig, chunkSig)
+				return nil, fmt.Errorf("%w: expected %s got %s", ErrChunkSignatureMismatch, sig, chunkSig)
 			}
 			prevSig = sig
 		}
 
 		if size > 0 {
 			if _, err := dst.Write(payload); err != nil {
-				return err
+				return nil, err
 			}
 			decodedLength += size
 			continue
@@ -172,25 +207,25 @@ func pumpSignedChunks(src io.Reader, dst io.Writer, verify bool, sa *StreamingAu
 
 		trailers, err := readTrailerHeaders(reader, sa != nil)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if sa != nil {
 			// The zero-size chunk is a normal PAYLOAD chunk signing an empty
 			// payload; trailing headers carry a separate TRAILER signature.
 			terminalSig := computeChunkSignature(sa, prevSig, nil)
 			if !equalSignature(terminalSig, chunkSig) {
-				return fmt.Errorf("%w: terminal signature expected %s got %s",
+				return nil, fmt.Errorf("%w: terminal signature expected %s got %s",
 					ErrChunkSignatureMismatch, terminalSig, chunkSig)
 			}
 			if err := verifyTrailerSection(sa, trailers, chunkSig); err != nil {
-				return err
+				return nil, err
 			}
 			if sa.HasDecodedContentLength && decodedLength != sa.DecodedContentLength {
-				return fmt.Errorf("%w: decoded %d declared %d",
+				return nil, fmt.Errorf("%w: decoded %d declared %d",
 					ErrDecodedContentLengthMismatch, decodedLength, sa.DecodedContentLength)
 			}
 		}
-		return nil
+		return trailers, nil
 	}
 }
 

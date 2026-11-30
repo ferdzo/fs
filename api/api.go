@@ -45,6 +45,7 @@ const (
 	maxDeleteObjects              = 1000
 	maxObjectKeyBytes             = 1024
 	maxAWSChunkedLineBytes        = 8 << 10
+	maxAWSChunkedTrailers         = 32
 	serverReadHeaderTimeout       = 5 * time.Second
 	// serverReadTimeout and serverWriteTimeout are disabled on purpose: both
 	// cover the full request/response lifetime including streaming bodies, so a
@@ -928,7 +929,7 @@ func selectBodyReader(r *http.Request, decodeOut *io.ReadCloser) io.Reader {
 		return nil
 	}
 	if shouldDecodeAWSChunkedPayload(r) {
-		ds := newAWSChunkedDecodingReader(r.Body)
+		ds := newAWSChunkedDecodingReaderWithTrailers(r.Body, declaredChecksumTrailers(r))
 		*decodeOut = ds
 		return ds
 	}
@@ -949,6 +950,10 @@ func hasUnsupportedAWSChunkedPayload(r *http.Request) bool {
 }
 
 func newAWSChunkedDecodingReader(src io.Reader) io.ReadCloser {
+	return newAWSChunkedDecodingReaderWithTrailers(src, nil)
+}
+
+func newAWSChunkedDecodingReaderWithTrailers(src io.Reader, declaredTrailers []string) io.ReadCloser {
 	probedReader, isAWSChunked := probeAWSChunkedPayload(src)
 	if !isAWSChunked {
 		return io.NopCloser(probedReader)
@@ -956,7 +961,7 @@ func newAWSChunkedDecodingReader(src io.Reader) io.ReadCloser {
 
 	pr, pw := io.Pipe()
 	utils.Go("aws-chunked-decode", func() {
-		if err := decodeAWSChunkedPayload(probedReader, pw); err != nil {
+		if err := decodeAWSChunkedPayloadWithTrailers(probedReader, pw, declaredTrailers); err != nil {
 			_ = pw.CloseWithError(err)
 			return
 		}
@@ -993,7 +998,13 @@ func probeAWSChunkedPayload(src io.Reader) (io.Reader, bool) {
 }
 
 func decodeAWSChunkedPayload(src io.Reader, dst io.Writer) error {
+	return decodeAWSChunkedPayloadWithTrailers(src, dst, nil)
+}
+
+func decodeAWSChunkedPayloadWithTrailers(src io.Reader, dst io.Writer, declaredTrailers []string) error {
 	reader := bufio.NewReaderSize(src, maxAWSChunkedLineBytes)
+	acc := newChecksumAccumulator()
+	sink := io.MultiWriter(dst, acc)
 	for {
 		headerLine, err := readAWSChunkedLine(reader)
 		if err != nil {
@@ -1013,18 +1024,26 @@ func decodeAWSChunkedPayload(src io.Reader, dst io.Writer) error {
 			return fmt.Errorf("invalid aws-chunked size: %d", chunkSize)
 		}
 		if chunkSize == 0 {
-			for {
+			trailers := make(map[string]string)
+			for count := 0; ; count++ {
 				line, err := readAWSChunkedLine(reader)
 				if err != nil {
 					return err
 				}
 				if line == "\r\n" || line == "\n" {
-					return nil
+					return acc.verifyTrailers(trailers, declaredTrailers)
+				}
+				if count >= maxAWSChunkedTrailers {
+					return service.ErrEntityTooLarge
+				}
+				trimmed := strings.TrimRight(line, "\r\n")
+				if name, val, ok := strings.Cut(trimmed, ":"); ok {
+					trailers[strings.ToLower(strings.TrimSpace(name))] = strings.TrimSpace(val)
 				}
 			}
 		}
 		if chunkSize > 0 {
-			if _, err := io.CopyN(dst, reader, chunkSize); err != nil {
+			if _, err := io.CopyN(sink, reader, chunkSize); err != nil {
 				return err
 			}
 		}
