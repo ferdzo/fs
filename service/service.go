@@ -313,6 +313,10 @@ func (s *ObjectService) CopyObjectVersionConditional(srcBucket, srcKey, srcVersi
 		s.testHookCopyAfterPin()
 	}
 
+	if err := s.verifyChunks(source.Chunks); err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	manifest := &models.ObjectManifest{
 		Bucket:      dstBucket,
@@ -1007,12 +1011,39 @@ func (s *ObjectService) CompleteMultipartUpload(bucket, key, uploadID string, co
 		}
 	}
 
+	if err := s.verifyChunks(chunks); err != nil {
+		return nil, err
+	}
+
 	if err := s.metadata.CompleteMultipartUpload(uploadID, manifest, uuid.NewString(), now); err != nil {
 		return nil, multipartLifecycleError(err)
 	}
 
 	success = true
 	return manifest, nil
+}
+
+// verifyChunks verifies that every referenced chunk exists on disk and passes
+// content-addressed SHA-256 verification before metadata operations commit a
+// manifest referencing them (CopyObject, CompleteMultipartUpload).
+func (s *ObjectService) verifyChunks(chunks []string) error {
+	seen := make(map[string]struct{}, len(chunks))
+	for _, cid := range chunks {
+		if cid == "" {
+			continue
+		}
+		if _, ok := seen[cid]; ok {
+			continue
+		}
+		seen[cid] = struct{}{}
+		if _, err := s.blob.GetBlob(cid); err != nil {
+			if errors.Is(err, storage.ErrChunkMissing) {
+				return fmt.Errorf("%w: chunk %s", ErrChunkMissing, cid)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *ObjectService) AbortMultipartUpload(bucket, key, uploadID string) error {
