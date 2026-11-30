@@ -163,6 +163,8 @@ func sendStalledPutRequest(t *testing.T, ts *testServer, bucket, key string, dec
 	}
 	req.ContentLength = declaredLen
 	sum := sha256Hex(payload)
+	req.Header.Set("x-amz-content-sha256", sum)
+	req.Header.Set("x-amz-date", time.Now().UTC().Format("20060102T150405Z"))
 	creds := awsCredentials(defaultRootUser, defaultRootPass)
 	if err := signHTTPRequest(req, creds, sum); err != nil {
 		t.Fatalf("SignHTTP: %v", err)

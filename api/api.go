@@ -631,7 +631,13 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request) {
 			defer decodeStream.Close()
 		}
 
-		etag, err := h.svc.UploadPart(bucket, key, uploadID, partNumber, bodyReader)
+		verifiedReader, err := wrapChecksumVerifier(r, bodyReader)
+		if err != nil {
+			writeMappedS3Error(w, r, err)
+			return
+		}
+
+		etag, err := h.svc.UploadPart(bucket, key, uploadID, partNumber, verifiedReader)
 		if err != nil {
 			writeMappedS3Error(w, r, err)
 			return
@@ -722,7 +728,13 @@ func (h *Handler) handlePutObject(w http.ResponseWriter, r *http.Request) {
 		defer decodeStream.Close()
 	}
 
-	manifest, err := h.svc.PutObjectConditional(bucket, key, contentType, ifNoneMatch, bodyReader)
+	verifiedReader, err := wrapChecksumVerifier(r, bodyReader)
+	if err != nil {
+		writeMappedS3Error(w, r, err)
+		return
+	}
+
+	manifest, err := h.svc.PutObjectConditional(bucket, key, contentType, ifNoneMatch, verifiedReader)
 
 	if err != nil {
 		writeMappedS3Error(w, r, err)

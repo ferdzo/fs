@@ -2,6 +2,8 @@ package storage
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -238,5 +240,31 @@ func corruptChunk(t *testing.T, root, chunkID string, data []byte) {
 	path := filepath.Join(root, blobRoot, chunkID[:2], chunkID[2:4], chunkID)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("corrupt chunk: %v", err)
+	}
+}
+
+func TestSaveBlobFailsWhenRepairRenameFailsOnCorruptTarget(t *testing.T) {
+	root := t.TempDir()
+	bs, err := NewBlobStore(root, 64)
+	if err != nil {
+		t.Fatalf("new blob store: %v", err)
+	}
+
+	data := []byte("verified-chunk-bytes")
+	sum := sha256.Sum256(data)
+	chunkID := hex.EncodeToString(sum[:])
+
+	// Place a non-empty directory at the destination path so os.Stat succeeds
+	// while os.ReadFile fails and os.Rename(file, nonEmptyDir) returns EISDIR.
+	targetDir := filepath.Join(root, blobRoot, chunkID[:2], chunkID[2:4], chunkID)
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatalf("mkdir corrupt target dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(targetDir, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+
+	if err := bs.saveBlob(chunkID, data); err == nil {
+		t.Fatal("saveBlob succeeded despite failed repair rename over invalid target")
 	}
 }

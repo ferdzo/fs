@@ -1162,16 +1162,34 @@ func (s *ObjectService) GarbageCollect() error {
 	if err != nil {
 		return err
 	}
+	fromQueue := make(map[string]struct{}, len(candidates))
+	for _, cid := range candidates {
+		fromQueue[cid] = struct{}{}
+	}
+	if lister, ok := s.blob.(interface{ ListChunks() ([]string, error) }); ok {
+		if diskChunks, listErr := lister.ListChunks(); listErr == nil {
+			for _, cid := range diskChunks {
+				if _, seen := fromQueue[cid]; seen {
+					continue
+				}
+				if refCount, refErr := s.metadata.ChunkRefCount(cid); refErr == nil && refCount == 0 {
+					candidates = append(candidates, cid)
+				}
+			}
+		}
+	}
 
 	if s.testHookAfterGCSnapshot != nil {
 		s.testHookAfterGCSnapshot()
 	}
 
-	clearFromQueue := make([]string, 0, len(candidates))
+	clearFromQueue := make([]string, 0, len(fromQueue))
 	for _, chunkID := range candidates {
 		mt, ok := s.blob.StatChunk(chunkID)
 		if !ok {
-			clearFromQueue = append(clearFromQueue, chunkID)
+			if _, queued := fromQueue[chunkID]; queued {
+				clearFromQueue = append(clearFromQueue, chunkID)
+			}
 			continue
 		}
 		if s.gcGrace > 0 && time.Since(mt) < s.gcGrace {
@@ -1202,7 +1220,9 @@ func (s *ObjectService) GarbageCollect() error {
 			continue
 		}
 		deletedChunks++
-		clearFromQueue = append(clearFromQueue, chunkID)
+		if _, queued := fromQueue[chunkID]; queued {
+			clearFromQueue = append(clearFromQueue, chunkID)
+		}
 	}
 	if len(clearFromQueue) > 0 {
 		if err := s.metadata.RemoveGCQueueEntries(clearFromQueue); err != nil {

@@ -227,8 +227,9 @@ func (bs *BlobStore) saveBlob(chunkID string, data []byte) error {
 				return nil
 			}
 		}
-		// Existing chunk file is truncated, oversized, or corrupted: fall through
-		// to atomically overwrite it with verified bytes.
+		// Existing disk chunk file is truncated, oversized, or corrupted: fall
+		// through to atomically overwrite it with verified bytes (BlobStore disk
+		// backend only).
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -258,7 +259,7 @@ func (bs *BlobStore) saveBlob(chunkID string, data []byte) error {
 	}
 
 	if err := os.Rename(tmpPath, fullPath); err != nil {
-		if _, statErr := os.Stat(fullPath); statErr == nil {
+		if existing, readErr := os.ReadFile(fullPath); readErr == nil && bytes.Equal(existing, data) {
 			success = true
 			return nil
 		}

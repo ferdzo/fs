@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -16,7 +17,12 @@ import (
 
 func TestCrashSIGKILLDurabilityAndMidOverwriteSafety(t *testing.T) {
 	t.Parallel()
-	ts := startServer(t, serverOpts{ChunkSize: 65536})
+	const chunkSize = 65536
+	graceSec := 0
+	ts := startServer(t, serverOpts{
+		ChunkSize:  chunkSize,
+		GCGraceSec: &graceSec,
+	})
 	client := ts.RootS3Client()
 	mustCreateBucket(t, client, "crash")
 	if _, err := client.PutBucketVersioning(context.Background(), &s3.PutBucketVersioningInput{
@@ -42,10 +48,33 @@ func TestCrashSIGKILLDurabilityAndMidOverwriteSafety(t *testing.T) {
 		t.Fatalf("DeleteObject: %v", err)
 	}
 
-	// Hold an unfinished overwrite PUT open, then SIGKILL server mid-flight.
-	conn := sendStalledPutRequest(t, ts, "crash", "overwrite.bin", 200*1024, deterministicBytes(32*1024, 9))
+	// Stream more than one full chunk (72 KiB > 64 KiB) before stalling, wait
+	// for that finalized chunk to land on disk, then SIGKILL mid-flight.
+	inFlightPrefix := deterministicBytes(72*1024, 9)
+	orphanChunkID := sha256Hex(inFlightPrefix[:chunkSize])
+	conn := sendStalledPutRequest(t, ts, "crash", "overwrite.bin", 200*1024, inFlightPrefix)
 	defer conn.Close()
-	time.Sleep(100 * time.Millisecond)
+
+	landed := false
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		chunks, _, err := ts.BlobFiles()
+		if err == nil {
+			for _, p := range chunks {
+				if filepath.Base(p) == orphanChunkID {
+					landed = true
+					break
+				}
+			}
+		}
+		if landed {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !landed {
+		t.Fatalf("full first chunk %s did not land on disk before SIGKILL", orphanChunkID)
+	}
 
 	ts.Kill()
 	_ = conn.Close()
@@ -65,6 +94,25 @@ func TestCrashSIGKILLDurabilityAndMidOverwriteSafety(t *testing.T) {
 		Key:    aws.String("deleted.bin"),
 	}); err == nil {
 		t.Fatalf("deleted.bin resurrected after SIGKILL")
+	}
+
+	// Verify GC reclaims the orphaned full chunk landed before SIGKILL without
+	// affecting intact objects.
+	ts.TriggerGC(t)
+	chunksAfterGC, _, err := ts.BlobFiles()
+	if err != nil {
+		t.Fatalf("BlobFiles after GC: %v", err)
+	}
+	for _, p := range chunksAfterGC {
+		if filepath.Base(p) == orphanChunkID {
+			t.Fatalf("orphaned chunk %s survived GC after SIGKILL", orphanChunkID)
+		}
+	}
+	if got := mustGetBytes(t, client, "crash", "stable.bin"); !bytes.Equal(got, stable) {
+		t.Fatalf("stable.bin altered after GC")
+	}
+	if got := mustGetBytes(t, client, "crash", "overwrite.bin"); !bytes.Equal(got, v1) {
+		t.Fatalf("overwrite.bin altered after GC")
 	}
 }
 

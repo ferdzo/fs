@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/md5"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -60,6 +62,14 @@ func TestIntegrityBadChecksumAndStreamingRejection(t *testing.T) {
 	ts := startServer(t, serverOpts{ChunkSize: 16384})
 	client := ts.RootS3Client()
 	mustCreateBucket(t, client, "bad-hash")
+	if _, err := client.PutBucketVersioning(context.Background(), &s3.PutBucketVersioningInput{
+		Bucket: aws.String("bad-hash"),
+		VersioningConfiguration: &types.VersioningConfiguration{
+			Status: types.BucketVersioningStatusEnabled,
+		},
+	}); err != nil {
+		t.Fatalf("PutBucketVersioning: %v", err)
+	}
 
 	orig := []byte("original-safe-payload-bytes")
 	mustPutBytes(t, client, "bad-hash", "target.bin", orig)
@@ -131,9 +141,64 @@ func TestIntegrityBadChecksumAndStreamingRejection(t *testing.T) {
 		t.Fatalf("expected 0 parts after rejected UploadPart, got %d", len(partsOut.Parts))
 	}
 
-	// Verify existing object was never replaced or corrupted.
+	// 4. Validly signed PUT (valid x-amz-content-sha256 matching wire body) with incorrect Content-MD5 -> BadDigest, no new version.
+	validWireBody := []byte("validly-signed-body-wrong-md5-or-checksum")
+	wrongMD5 := md5.Sum([]byte("some-other-payload"))
+	respBadMD5, err := ts.SignedHTTPRequest(
+		context.Background(),
+		http.MethodPut,
+		"/bad-hash/target.bin",
+		defaultRootUser,
+		defaultRootPass,
+		validWireBody,
+		map[string]string{
+			"Content-MD5": base64.StdEncoding.EncodeToString(wrongMD5[:]),
+		},
+	)
+	if err != nil {
+		t.Fatalf("SignedHTTPRequest bad Content-MD5: %v", err)
+	}
+	badMD5Body, _ := io.ReadAll(respBadMD5.Body)
+	_ = respBadMD5.Body.Close()
+	if respBadMD5.StatusCode != http.StatusBadRequest || !strings.Contains(string(badMD5Body), "<Code>BadDigest</Code>") {
+		t.Fatalf("signed PUT wrong Content-MD5 = (%d, %s), want 400 BadDigest", respBadMD5.StatusCode, string(badMD5Body))
+	}
+
+	// 5. Validly signed PUT with incorrect x-amz-checksum-sha256 -> BadDigest, no new version.
+	wrongSHA256 := sha256.Sum256([]byte("some-other-payload"))
+	respBadSHA, err := ts.SignedHTTPRequest(
+		context.Background(),
+		http.MethodPut,
+		"/bad-hash/target.bin",
+		defaultRootUser,
+		defaultRootPass,
+		validWireBody,
+		map[string]string{
+			"x-amz-checksum-sha256": base64.StdEncoding.EncodeToString(wrongSHA256[:]),
+		},
+	)
+	if err != nil {
+		t.Fatalf("SignedHTTPRequest bad x-amz-checksum-sha256: %v", err)
+	}
+	badSHABody, _ := io.ReadAll(respBadSHA.Body)
+	_ = respBadSHA.Body.Close()
+	if respBadSHA.StatusCode != http.StatusBadRequest || !strings.Contains(string(badSHABody), "<Code>BadDigest</Code>") {
+		t.Fatalf("signed PUT wrong x-amz-checksum-sha256 = (%d, %s), want 400 BadDigest", respBadSHA.StatusCode, string(badSHABody))
+	}
+
+	// Verify existing object was never replaced or versioned by rejected uploads.
 	if got := mustGetBytes(t, client, "bad-hash", "target.bin"); !bytes.Equal(got, orig) {
 		t.Fatalf("existing object mutated by rejected uploads")
+	}
+	versOut, err := client.ListObjectVersions(context.Background(), &s3.ListObjectVersionsInput{
+		Bucket: aws.String("bad-hash"),
+		Prefix: aws.String("target.bin"),
+	})
+	if err != nil {
+		t.Fatalf("ListObjectVersions: %v", err)
+	}
+	if len(versOut.Versions) != 1 {
+		t.Fatalf("target.bin versions count = %d, want 1", len(versOut.Versions))
 	}
 }
 
