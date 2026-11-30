@@ -320,6 +320,17 @@ func (es *ErasureStore) encodeChunkShards(data []byte) ([][]byte, error) {
 	return shards, nil
 }
 
+func (es *ErasureStore) tailGrace() time.Duration {
+	grace := min(75*time.Millisecond, es.reqTimeout/4)
+	if grace < 5*time.Millisecond && es.reqTimeout >= 5*time.Millisecond {
+		return 5 * time.Millisecond
+	}
+	if grace <= 0 {
+		return es.reqTimeout
+	}
+	return grace
+}
+
 func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 	start := time.Now()
 	success := false
@@ -332,84 +343,80 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		return fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 
-	statCtx, statCancel := es.opContext()
-	present := make([]bool, es.totalShards)
-	var statWG sync.WaitGroup
-	for i, target := range es.targets {
-		statWG.Add(1)
-		go func(idx int, tgt ShardTarget) {
-			defer statWG.Done()
-			_, ok, err := tgt.StatShard(statCtx, chunkID, idx)
-			if err == nil && ok {
-				present[idx] = true
-			}
-		}(i, target)
-	}
-	statWG.Wait()
-	statCancel()
-
-	needWrite := make([]bool, es.totalShards)
-	alreadyPresent := 0
-	for i := 0; i < es.totalShards; i++ {
-		if present[i] {
-			alreadyPresent++
-		} else {
-			needWrite[i] = true
-		}
-	}
-	if alreadyPresent == es.totalShards {
-		success = true
-		return nil
-	}
-
 	shards, err := es.encodeChunkShards(data)
 	if err != nil {
 		return err
 	}
 
+	origSize := uint64(len(data))
+	frames := make([][]byte, es.totalShards)
+	for i := 0; i < es.totalShards; i++ {
+		frames[i] = encodeShardFrame(es.dataShards, es.parityShards, i, origSize, shards[i])
+	}
+
 	writeCtx, writeCancel := es.opContext()
 	defer writeCancel()
 
-	origSize := uint64(len(data))
-	writeErrs := make([]error, es.totalShards)
-	var wg sync.WaitGroup
-	for i := 0; i < es.totalShards; i++ {
-		if !needWrite[i] {
-			continue
-		}
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			frame := encodeShardFrame(es.dataShards, es.parityShards, idx, origSize, shards[idx])
-			writeErrs[idx] = es.targets[idx].PutShard(writeCtx, chunkID, idx, frame)
-		}(i)
+	type writeResult struct {
+		idx int
+		err error
 	}
-	wg.Wait()
-
-	available := 0
-	var firstErr error
+	doneCh := make(chan writeResult, es.totalShards)
 	for i := 0; i < es.totalShards; i++ {
-		if !needWrite[i] || writeErrs[i] == nil {
-			available++
-			continue
-		}
-		if firstErr == nil {
-			firstErr = writeErrs[i]
-		}
+		go func(idx int, frame []byte) {
+			doneCh <- writeResult{
+				idx: idx,
+				err: es.targets[idx].PutShard(writeCtx, chunkID, idx, frame),
+			}
+		}(i, frames[i])
 	}
 
 	required := es.dataShards
 	if es.strictWrite {
 		required = es.totalShards
 	}
-	if available < required {
-		return fmt.Errorf("erasure write quorum not met for chunk %s (%d/%d shards available, need %d): %w",
-			chunkID, available, es.totalShards, required, firstErr)
+
+	succeeded := 0
+	completed := 0
+	var firstErr error
+	var tailCh <-chan time.Time
+	var tailTimer *time.Timer
+	defer func() {
+		if tailTimer != nil {
+			tailTimer.Stop()
+		}
+	}()
+
+	for completed < es.totalShards {
+		select {
+		case res := <-doneCh:
+			completed++
+			if res.err == nil {
+				succeeded++
+				if !es.strictWrite && succeeded >= required && tailTimer == nil && completed < es.totalShards {
+					tailTimer = time.NewTimer(es.tailGrace())
+					tailCh = tailTimer.C
+				}
+			} else if firstErr == nil {
+				firstErr = res.err
+			}
+		case <-tailCh:
+			if firstErr == nil {
+				firstErr = fmt.Errorf("erasure write tail timeout after %v", es.tailGrace())
+			}
+			writeCancel()
+			completed = es.totalShards
+		}
 	}
-	if available < es.totalShards {
+
+	if succeeded < required {
+		return fmt.Errorf("erasure write quorum not met for chunk %s (%d/%d shards available, need %d): %w",
+			chunkID, succeeded, es.totalShards, required, firstErr)
+	}
+	if succeeded < es.totalShards {
 		slog.Warn("erasure_degraded_write",
 			"chunk_id", chunkID,
-			"available_shards", available,
+			"available_shards", succeeded,
 			"total_shards", es.totalShards,
 			"error", firstErr,
 		)
@@ -451,22 +458,107 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 
-	dataCtx, dataCancel := es.opContext()
-	results := make([]shardReadResult, es.totalShards)
-	es.readShardRange(dataCtx, chunkID, 0, es.dataShards, results)
-	dataCancel()
+	readCtx, readCancel := es.opContext()
+	defer readCancel()
 
-	if data, ok := es.tryAssembleDataFastPath(chunkID, results[:es.dataShards]); ok {
-		readBytes = int64(len(data))
-		success = true
-		return data, nil
+	results := make([]shardReadResult, es.totalShards)
+	gotResult := make([]bool, es.totalShards)
+	resCh := make(chan shardReadResult, es.totalShards)
+	launched := 0
+	received := 0
+	parityLaunched := false
+	validCount := 0
+
+	launchShard := func(idx int) {
+		launched++
+		go func() {
+			resCh <- readAndVerifyShardFromTarget(readCtx, es.targets[idx], chunkID, idx, es.dataShards, es.parityShards)
+		}()
 	}
 
-	// Read parity shards with a fresh phase deadline so a stalled data peer
-	// cannot starve parity reads or reconstruction.
-	parityCtx, parityCancel := es.opContext()
-	es.readShardRange(parityCtx, chunkID, es.dataShards, es.totalShards, results)
-	parityCancel()
+	for i := 0; i < es.dataShards; i++ {
+		launchShard(i)
+	}
+
+	hedgeTimer := time.NewTimer(es.tailGrace())
+	defer hedgeTimer.Stop()
+	hedgeCh := hedgeTimer.C
+
+	var tailTimer *time.Timer
+	var tailCh <-chan time.Time
+	defer func() {
+		if tailTimer != nil {
+			tailTimer.Stop()
+		}
+	}()
+
+	launchParity := func() {
+		if parityLaunched {
+			return
+		}
+		parityLaunched = true
+		hedgeCh = nil
+		hedgeTimer.Stop()
+		for i := es.dataShards; i < es.totalShards; i++ {
+			launchShard(i)
+		}
+	}
+
+collectLoop:
+	for received < launched {
+		select {
+		case res := <-resCh:
+			received++
+			gotResult[res.index] = true
+			results[res.index] = res
+			if res.status == shardOK {
+				validCount++
+			} else {
+				launchParity()
+			}
+			if !parityLaunched && validCount == es.dataShards {
+				continue
+			}
+			if parityLaunched && !es.autoHeal && validCount >= es.dataShards {
+				readCancel()
+				break collectLoop
+			}
+			if parityLaunched && es.autoHeal && validCount >= es.dataShards && tailTimer == nil && received < launched {
+				tailTimer = time.NewTimer(es.tailGrace())
+				tailCh = tailTimer.C
+			}
+		case <-hedgeCh:
+			launchParity()
+		case <-tailCh:
+			readCancel()
+			break collectLoop
+		}
+	}
+
+	if !parityLaunched {
+		if data, ok := es.tryAssembleDataFastPath(chunkID, results[:es.dataShards]); ok {
+			readBytes = int64(len(data))
+			success = true
+			return data, nil
+		}
+		launchParity()
+		for received < launched {
+			res := <-resCh
+			received++
+			gotResult[res.index] = true
+			results[res.index] = res
+		}
+	}
+
+	for i := 0; i < es.totalShards; i++ {
+		if !gotResult[i] {
+			results[i] = shardReadResult{
+				index:  i,
+				status: shardIOError,
+				err:    context.DeadlineExceeded,
+			}
+		}
+	}
 
 	plaintext, shards, origSize, err := reconstructChunkFromResults(es.encoder, es.dataShards, es.parityShards, chunkID, results)
 	if err != nil {

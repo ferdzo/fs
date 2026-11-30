@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -77,6 +78,11 @@ func (l *LocalShardTarget) PutShard(ctx context.Context, chunkID string, slot in
 		return fmt.Errorf("invalid shard slot %d", slot)
 	}
 	shardPath := erasureShardPath(l.root, chunkID, slot)
+	if info, err := os.Stat(shardPath); err == nil && info.Size() == int64(len(frame)) {
+		if existing, readErr := os.ReadFile(shardPath); readErr == nil && bytes.Equal(existing, frame) {
+			return nil
+		}
+	}
 	dir := filepath.Dir(shardPath)
 	tmpPattern := erasureShardFileName(chunkID, slot) + ".tmp-*"
 	return writeFileAtomic(dir, tmpPattern, shardPath, frame)

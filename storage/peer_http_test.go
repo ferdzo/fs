@@ -557,6 +557,108 @@ func TestPeerShardSlowPeerDoesNotExhaustWriteOrReadQuorum(t *testing.T) {
 	}
 }
 
+func TestPeerShardSlowPeerMultiChunkLatency(t *testing.T) {
+	const (
+		secret     = "slow-peer-multichunk-secret"
+		chunkSize  = 1024
+		chunkCount = 8
+	)
+	nodes := make([]*peerTestNode, 6)
+	for i := range nodes {
+		nodes[i] = startPeerTestNode(t, secret)
+	}
+
+	slowLocal, err := NewLocalShardTarget(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalShardTarget: %v", err)
+	}
+	innerSlow, err := NewPeerShardHandler(slowLocal, PeerServerOptions{ClusterSecret: secret})
+	if err != nil {
+		t.Fatalf("NewPeerShardHandler(slow): %v", err)
+	}
+	nodes[0].Stop()
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_peer/v1/slot" && r.URL.Path != "/_peer/v1/healthz" {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		innerSlow.ServeHTTP(w, r)
+	}))
+	t.Cleanup(slowSrv.Close)
+
+	targets := make([]ShardTarget, 6)
+	pt0, err := NewHTTPPeerTarget(slowSrv.URL, PeerClientOptions{
+		ClusterSecret: secret,
+		Timeout:       3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPPeerTarget(slow): %v", err)
+	}
+	targets[0] = pt0
+	copy(targets[1:], buildPeerTargets(t, nodes[1:], secret))
+
+	es, err := NewErasureStore(ErasureConfig{
+		Targets:        targets,
+		DataShards:     4,
+		ParityShards:   2,
+		ChunkSize:      chunkSize,
+		AutoHeal:       false,
+		RequestTimeout: 300 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewErasureStore: %v", err)
+	}
+
+	// Each chunk has distinct bytes so every write hits all targets.
+	payload := make([]byte, chunkCount*chunkSize)
+	for i := range payload {
+		payload[i] = byte((i*37 + i/chunkSize*13) & 0xff)
+	}
+
+	writeStart := time.Now()
+	ids, _, _, _, err := es.IngestStreamWithSizes(bytes.NewReader(payload), nil)
+	writeElapsed := time.Since(writeStart)
+	if err != nil {
+		t.Fatalf("IngestStreamWithSizes (8 chunks): %v", err)
+	}
+	if len(ids) != chunkCount {
+		t.Fatalf("chunk count = %d, want %d", len(ids), chunkCount)
+	}
+	// Without preflight elimination + tail timeout, 8 chunks * 300ms would take >= 2.4s.
+	if writeElapsed >= 1200*time.Millisecond {
+		t.Fatalf("8-chunk write took %v with 300ms RequestTimeout (expected well under 1.2s)", writeElapsed)
+	}
+
+	pr, pw := io.Pipe()
+	errCh := make(chan error, 1)
+	readStart := time.Now()
+	go func() {
+		err := es.AssembleStream(ids, pw)
+		if err != nil {
+			_ = pw.CloseWithError(err)
+		} else {
+			_ = pw.Close()
+		}
+		errCh <- err
+	}()
+	got, readErr := io.ReadAll(pr)
+	assembleErr := <-errCh
+	readElapsed := time.Since(readStart)
+	if readErr != nil || assembleErr != nil {
+		t.Fatalf("AssembleStream (8 chunks) readErr=%v assembleErr=%v", readErr, assembleErr)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("8-chunk payload mismatch with stalled peer 0")
+	}
+	if readElapsed >= 1200*time.Millisecond {
+		t.Fatalf("8-chunk read took %v with 300ms RequestTimeout (expected well under 1.2s)", readElapsed)
+	}
+	t.Logf("8-chunk slow-peer latency: write=%v read=%v (RequestTimeout=300ms)", writeElapsed, readElapsed)
+}
+
 func TestPeerHTTPEmptyClusterSecretRejected(t *testing.T) {
 	lt, err := NewLocalShardTarget(t.TempDir())
 	if err != nil {
