@@ -19,12 +19,18 @@ import (
 )
 
 const (
-	peerTimestampHeader = "X-FS-Peer-Timestamp"
-	peerSignatureHeader = "X-FS-Peer-Signature"
-	peerModTimeHeader   = "X-FS-Shard-ModTime"
-	maxPeerClockSkew    = 5 * time.Minute
-	maxPeerFrameBytes   = maxChunkSize + erasureHeaderSize + 1024
+	peerTimestampHeader           = "X-FS-Peer-Timestamp"
+	peerSignatureHeader           = "X-FS-Peer-Signature"
+	peerModTimeHeader             = "X-FS-Shard-ModTime"
+	maxPeerClockSkew              = 5 * time.Minute
+	maxPeerFrameBytes             = maxChunkSize + erasureHeaderSize + 1024
+	maxPeerControlRespBytes int64 = 64 << 10
+	maxPeerChunkListBytes   int64 = 64 << 20
 )
+
+// ErrEmptyClusterSecret is returned when constructing a peer server or client
+// without a non-empty shared cluster secret.
+var ErrEmptyClusterSecret = errors.New("cluster secret is required")
 
 var emptySHA256Hex = func() string {
 	sum := sha256.Sum256(nil)
@@ -74,10 +80,16 @@ type HTTPPeerTarget struct {
 }
 
 // NewPeerShardHandler returns an http.Handler serving /_peer/v1/* endpoints
-// backed by local. When opts.ClusterSecret is non-empty, every mutating or read
-// endpoint (everything except GET /_peer/v1/healthz) enforces HMAC-SHA256
-// signatures with a 5-minute timestamp window.
-func NewPeerShardHandler(local *LocalShardTarget, opts PeerServerOptions) http.Handler {
+// backed by local. Requires a non-nil local target and non-empty
+// opts.ClusterSecret; every mutating or read endpoint except
+// GET /_peer/v1/healthz enforces HMAC-SHA256 signatures with a 5-minute window.
+func NewPeerShardHandler(local *LocalShardTarget, opts PeerServerOptions) (http.Handler, error) {
+	if local == nil {
+		return nil, errors.New("local shard target is required")
+	}
+	if strings.TrimSpace(opts.ClusterSecret) == "" {
+		return nil, ErrEmptyClusterSecret
+	}
 	nowFn := opts.now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -234,7 +246,7 @@ func NewPeerShardHandler(local *LocalShardTarget, opts PeerServerOptions) http.H
 		_ = json.NewEncoder(w).Encode(peerTempCleanupResponse{Removed: removed})
 	})
 
-	return mux
+	return mux, nil
 }
 
 func parsePeerShardPathVars(r *http.Request) (string, int, bool) {
@@ -265,8 +277,9 @@ func readAndVerifyPeerBody(w http.ResponseWriter, r *http.Request, maxBytes int6
 }
 
 func verifyPeerRequest(w http.ResponseWriter, r *http.Request, bodySHA256Hex, secret string, now time.Time) bool {
-	if secret == "" {
-		return true
+	if strings.TrimSpace(secret) == "" {
+		http.Error(w, "peer authentication not configured", http.StatusUnauthorized)
+		return false
 	}
 	tsRaw := strings.TrimSpace(r.Header.Get(peerTimestampHeader))
 	sigHex := strings.TrimSpace(r.Header.Get(peerSignatureHeader))
@@ -310,9 +323,6 @@ func computePeerHMAC(secret, method, path, tsRaw, bodySHA256Hex string) []byte {
 }
 
 func signPeerRequest(req *http.Request, body []byte, secret string, now time.Time) {
-	if secret == "" {
-		return
-	}
 	sum := sha256.Sum256(body)
 	tsRaw := strconv.FormatInt(now.Unix(), 10)
 	sig := hex.EncodeToString(computePeerHMAC(secret, req.Method, req.URL.Path, tsRaw, hex.EncodeToString(sum[:])))
@@ -321,8 +331,11 @@ func signPeerRequest(req *http.Request, body []byte, secret string, now time.Tim
 }
 
 // NewHTTPPeerTarget constructs a ShardTarget communicating with a remote node
-// serving NewPeerShardHandler at baseURL.
+// serving NewPeerShardHandler at baseURL. Requires a non-empty ClusterSecret.
 func NewHTTPPeerTarget(baseURL string, opts PeerClientOptions) (*HTTPPeerTarget, error) {
+	if strings.TrimSpace(opts.ClusterSecret) == "" {
+		return nil, ErrEmptyClusterSecret
+	}
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	parsed, err := url.Parse(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
@@ -364,7 +377,7 @@ func (p *HTTPPeerTarget) ID() string {
 	return p.baseURL
 }
 
-func (p *HTTPPeerTarget) do(ctx context.Context, method, path string, body []byte, contentType string) (*http.Response, []byte, error) {
+func (p *HTTPPeerTarget) do(ctx context.Context, method, path string, body []byte, contentType string, maxRespBytes int64) (*http.Response, []byte, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
@@ -387,9 +400,12 @@ func (p *HTTPPeerTarget) do(ctx context.Context, method, path string, body []byt
 	}
 	defer resp.Body.Close()
 
-	respBody, readErr := io.ReadAll(resp.Body)
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if readErr != nil {
 		return resp, nil, readErr
+	}
+	if int64(len(respBody)) > maxRespBytes {
+		return resp, nil, fmt.Errorf("peer %s response exceeded limit of %d bytes", p.baseURL, maxRespBytes)
 	}
 	return resp, respBody, nil
 }
@@ -403,7 +419,7 @@ func (p *HTTPPeerTarget) PrepareSlot(ctx context.Context, slot, dataShards, pari
 	if err != nil {
 		return err
 	}
-	resp, body, err := p.do(ctx, http.MethodPost, "/_peer/v1/slot", payload, "application/json")
+	resp, body, err := p.do(ctx, http.MethodPost, "/_peer/v1/slot", payload, "application/json", maxPeerControlRespBytes)
 	if err != nil {
 		return err
 	}
@@ -418,7 +434,7 @@ func (p *HTTPPeerTarget) PrepareSlot(ctx context.Context, slot, dataShards, pari
 
 func (p *HTTPPeerTarget) PutShard(ctx context.Context, chunkID string, slot int, frame []byte) error {
 	path := fmt.Sprintf("/_peer/v1/shards/%s/%d", chunkID, slot)
-	resp, body, err := p.do(ctx, http.MethodPut, path, frame, "application/octet-stream")
+	resp, body, err := p.do(ctx, http.MethodPut, path, frame, "application/octet-stream", maxPeerControlRespBytes)
 	if err != nil {
 		return err
 	}
@@ -430,7 +446,7 @@ func (p *HTTPPeerTarget) PutShard(ctx context.Context, chunkID string, slot int,
 
 func (p *HTTPPeerTarget) GetShard(ctx context.Context, chunkID string, slot int) ([]byte, error) {
 	path := fmt.Sprintf("/_peer/v1/shards/%s/%d", chunkID, slot)
-	resp, body, err := p.do(ctx, http.MethodGet, path, nil, "")
+	resp, body, err := p.do(ctx, http.MethodGet, path, nil, "", maxPeerFrameBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +461,7 @@ func (p *HTTPPeerTarget) GetShard(ctx context.Context, chunkID string, slot int)
 
 func (p *HTTPPeerTarget) StatShard(ctx context.Context, chunkID string, slot int) (time.Time, bool, error) {
 	path := fmt.Sprintf("/_peer/v1/shards/%s/%d", chunkID, slot)
-	resp, _, err := p.do(ctx, http.MethodHead, path, nil, "")
+	resp, _, err := p.do(ctx, http.MethodHead, path, nil, "", maxPeerControlRespBytes)
 	if err != nil {
 		return time.Time{}, false, err
 	}
@@ -465,7 +481,7 @@ func (p *HTTPPeerTarget) StatShard(ctx context.Context, chunkID string, slot int
 
 func (p *HTTPPeerTarget) DeleteShard(ctx context.Context, chunkID string, slot int) error {
 	path := fmt.Sprintf("/_peer/v1/shards/%s/%d", chunkID, slot)
-	resp, body, err := p.do(ctx, http.MethodDelete, path, nil, "")
+	resp, body, err := p.do(ctx, http.MethodDelete, path, nil, "", maxPeerControlRespBytes)
 	if err != nil {
 		return err
 	}
@@ -476,7 +492,7 @@ func (p *HTTPPeerTarget) DeleteShard(ctx context.Context, chunkID string, slot i
 }
 
 func (p *HTTPPeerTarget) ListChunks(ctx context.Context) ([]string, error) {
-	resp, body, err := p.do(ctx, http.MethodGet, "/_peer/v1/chunks", nil, "")
+	resp, body, err := p.do(ctx, http.MethodGet, "/_peer/v1/chunks", nil, "", maxPeerChunkListBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +511,7 @@ func (p *HTTPPeerTarget) RemoveStaleTempFiles(ctx context.Context, olderThan tim
 	if err != nil {
 		return 0, err
 	}
-	resp, body, err := p.do(ctx, http.MethodPost, "/_peer/v1/temp-cleanup", payload, "application/json")
+	resp, body, err := p.do(ctx, http.MethodPost, "/_peer/v1/temp-cleanup", payload, "application/json", maxPeerControlRespBytes)
 	if err != nil {
 		return 0, err
 	}

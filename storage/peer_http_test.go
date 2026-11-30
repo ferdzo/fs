@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,8 +57,12 @@ func (n *peerTestNode) baseURL() string {
 
 func (n *peerTestNode) serveOn(ln net.Listener) {
 	n.ln = ln
+	h, err := NewPeerShardHandler(n.local, PeerServerOptions{ClusterSecret: n.secret})
+	if err != nil {
+		n.t.Fatalf("NewPeerShardHandler: %v", err)
+	}
 	n.srv = &http.Server{
-		Handler: NewPeerShardHandler(n.local, PeerServerOptions{ClusterSecret: n.secret}),
+		Handler: h,
 	}
 	go func(srv *http.Server, l net.Listener) {
 		_ = srv.Serve(l)
@@ -482,4 +487,180 @@ func TestPeerShardDeleteListAndTempCleanup(t *testing.T) {
 		}
 	}
 	_ = fmt.Sprint("")
+}
+
+func TestPeerShardSlowPeerDoesNotExhaustWriteOrReadQuorum(t *testing.T) {
+	const secret = "slow-peer-secret"
+	nodes := make([]*peerTestNode, 6)
+	for i := range nodes {
+		nodes[i] = startPeerTestNode(t, secret)
+	}
+
+	// Build a separate stalled server wrapping peer 0's handler for HEAD/PUT/GET
+	// so POST /_peer/v1/slot succeeds at startup while StatShard/PutShard/GetShard
+	// exceed the 200ms per-phase timeout.
+	slowLocal, err := NewLocalShardTarget(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalShardTarget: %v", err)
+	}
+	innerSlow, err := NewPeerShardHandler(slowLocal, PeerServerOptions{ClusterSecret: secret})
+	if err != nil {
+		t.Fatalf("NewPeerShardHandler(slow): %v", err)
+	}
+	nodes[0].Stop()
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/_peer/v1/slot" && r.URL.Path != "/_peer/v1/healthz" {
+			select {
+			case <-time.After(1 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		innerSlow.ServeHTTP(w, r)
+	}))
+	t.Cleanup(slowSrv.Close)
+
+	targets := make([]ShardTarget, 6)
+	pt0, err := NewHTTPPeerTarget(slowSrv.URL, PeerClientOptions{
+		ClusterSecret: secret,
+		Timeout:       3 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPPeerTarget(slow): %v", err)
+	}
+	targets[0] = pt0
+	copy(targets[1:], buildPeerTargets(t, nodes[1:], secret))
+
+	es, err := NewErasureStore(ErasureConfig{
+		Targets:        targets,
+		DataShards:     4,
+		ParityShards:   2,
+		ChunkSize:      1024,
+		AutoHeal:       false,
+		RequestTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewErasureStore: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("slow-peer-phase-isolation-"), 40)
+	ids, _, _, _, err := es.IngestStreamWithSizes(bytes.NewReader(payload), nil)
+	if err != nil {
+		t.Fatalf("IngestStreamWithSizes with stalled peer 0: %v", err)
+	}
+	got, err := es.GetBlob(ids[0])
+	if err != nil {
+		t.Fatalf("GetBlob with stalled peer 0: %v", err)
+	}
+	if !bytes.Equal(got, payload[:1024]) {
+		t.Fatal("GetBlob payload mismatch with stalled peer 0")
+	}
+}
+
+func TestPeerHTTPEmptyClusterSecretRejected(t *testing.T) {
+	lt, err := NewLocalShardTarget(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewLocalShardTarget: %v", err)
+	}
+	for _, secret := range []string{"", "   ", "\t\n"} {
+		if _, err := NewPeerShardHandler(lt, PeerServerOptions{ClusterSecret: secret}); !errors.Is(err, ErrEmptyClusterSecret) {
+			t.Fatalf("NewPeerShardHandler(secret=%q) err = %v, want ErrEmptyClusterSecret", secret, err)
+		}
+		if _, err := NewHTTPPeerTarget("http://127.0.0.1:9999", PeerClientOptions{ClusterSecret: secret}); !errors.Is(err, ErrEmptyClusterSecret) {
+			t.Fatalf("NewHTTPPeerTarget(secret=%q) err = %v, want ErrEmptyClusterSecret", secret, err)
+		}
+	}
+}
+
+func TestPeerHTTPClientRejectsOversizedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_peer/v1/slot":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("A"), int(maxPeerControlRespBytes)+512))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(bytes.Repeat([]byte("B"), maxPeerFrameBytes+512))
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewHTTPPeerTarget(srv.URL, PeerClientOptions{
+		ClusterSecret: "oversized-secret",
+		Timeout:       2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewHTTPPeerTarget: %v", err)
+	}
+
+	if err := client.PrepareSlot(context.Background(), 0, 4, 2); err == nil || !strings.Contains(err.Error(), "exceeded limit") {
+		t.Fatalf("PrepareSlot oversized err = %v, want limit error", err)
+	}
+	cid := strings.Repeat("a", 64)
+	if _, err := client.GetShard(context.Background(), cid, 0); err == nil || !strings.Contains(err.Error(), "exceeded limit") {
+		t.Fatalf("GetShard oversized err = %v, want limit error", err)
+	}
+}
+
+func TestPeerShardStatChunkForGCDistinguishesOutageFromMissing(t *testing.T) {
+	const secret = "gc-stat-secret"
+	nodes := make([]*peerTestNode, 6)
+	for i := range nodes {
+		nodes[i] = startPeerTestNode(t, secret)
+	}
+	es, err := NewErasureStore(ErasureConfig{
+		Targets:        buildPeerTargets(t, nodes, secret),
+		DataShards:     4,
+		ParityShards:   2,
+		ChunkSize:      512,
+		RequestTimeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewErasureStore: %v", err)
+	}
+
+	ids, _, _, _, err := es.IngestStreamWithSizes(bytes.NewReader([]byte("gc-stat-check")), nil)
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+	cid := ids[0]
+
+	// 1. All peers up -> StatChunkForGC sees present chunk with nil error.
+	if _, exists, err := es.StatChunkForGC(cid); err != nil || !exists {
+		t.Fatalf("all peers up StatChunkForGC = (exists=%v, err=%v), want (true, nil)", exists, err)
+	}
+
+	// 2. Kill > M peers (3 down): StatChunk returns false (below K), but
+	// StatChunkForGC MUST return an error so GC does not drop queue entries.
+	for i := 0; i < 3; i++ {
+		nodes[i].Stop()
+	}
+	if _, ok := es.StatChunk(cid); ok {
+		t.Fatal("StatChunk = true with 3/6 peers stopped, want false")
+	}
+	if _, _, err := es.StatChunkForGC(cid); err == nil {
+		t.Fatal("StatChunkForGC returned nil error during 3-peer outage, want error")
+	}
+
+	// 3. Restart peers, delete 5 of 6 shards so < K remain: StatChunkForGC
+	// still reports exists=true so GC cleans the leftover shard cleanly.
+	for i := 0; i < 3; i++ {
+		nodes[i].Restart(false)
+	}
+	for i := 0; i < 5; i++ {
+		if err := os.Remove(erasureShardPath(nodes[i].root, cid, i)); err != nil {
+			t.Fatalf("remove shard %d: %v", i, err)
+		}
+	}
+	if _, exists, err := es.StatChunkForGC(cid); err != nil || !exists {
+		t.Fatalf("1 leftover shard StatChunkForGC = (exists=%v, err=%v), want (true, nil)", exists, err)
+	}
+
+	// 4. Delete final shard: all 6 peers confirm missing -> (false, nil).
+	if err := es.DeleteBlob(cid); err != nil {
+		t.Fatalf("DeleteBlob: %v", err)
+	}
+	if _, exists, err := es.StatChunkForGC(cid); err != nil || exists {
+		t.Fatalf("all deleted StatChunkForGC = (exists=%v, err=%v), want (false, nil)", exists, err)
+	}
 }

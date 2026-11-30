@@ -332,22 +332,21 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		return fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 
-	ctx, cancel := es.opContext()
-	defer cancel()
-
+	statCtx, statCancel := es.opContext()
 	present := make([]bool, es.totalShards)
 	var statWG sync.WaitGroup
 	for i, target := range es.targets {
 		statWG.Add(1)
 		go func(idx int, tgt ShardTarget) {
 			defer statWG.Done()
-			_, ok, err := tgt.StatShard(ctx, chunkID, idx)
+			_, ok, err := tgt.StatShard(statCtx, chunkID, idx)
 			if err == nil && ok {
 				present[idx] = true
 			}
 		}(i, target)
 	}
 	statWG.Wait()
+	statCancel()
 
 	needWrite := make([]bool, es.totalShards)
 	alreadyPresent := 0
@@ -368,6 +367,9 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		return err
 	}
 
+	writeCtx, writeCancel := es.opContext()
+	defer writeCancel()
+
 	origSize := uint64(len(data))
 	writeErrs := make([]error, es.totalShards)
 	var wg sync.WaitGroup
@@ -379,7 +381,7 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		go func(idx int) {
 			defer wg.Done()
 			frame := encodeShardFrame(es.dataShards, es.parityShards, idx, origSize, shards[idx])
-			writeErrs[idx] = es.targets[idx].PutShard(ctx, chunkID, idx, frame)
+			writeErrs[idx] = es.targets[idx].PutShard(writeCtx, chunkID, idx, frame)
 		}(i)
 	}
 	wg.Wait()
@@ -449,11 +451,10 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 
-	ctx, cancel := es.opContext()
-	defer cancel()
-
+	dataCtx, dataCancel := es.opContext()
 	results := make([]shardReadResult, es.totalShards)
-	es.readShardRange(ctx, chunkID, 0, es.dataShards, results)
+	es.readShardRange(dataCtx, chunkID, 0, es.dataShards, results)
+	dataCancel()
 
 	if data, ok := es.tryAssembleDataFastPath(chunkID, results[:es.dataShards]); ok {
 		readBytes = int64(len(data))
@@ -461,15 +462,21 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 		return data, nil
 	}
 
-	// Read parity shards too so we can reconstruct and optionally auto-heal.
-	es.readShardRange(ctx, chunkID, es.dataShards, es.totalShards, results)
+	// Read parity shards with a fresh phase deadline so a stalled data peer
+	// cannot starve parity reads or reconstruction.
+	parityCtx, parityCancel := es.opContext()
+	es.readShardRange(parityCtx, chunkID, es.dataShards, es.totalShards, results)
+	parityCancel()
+
 	plaintext, shards, origSize, err := reconstructChunkFromResults(es.encoder, es.dataShards, es.parityShards, chunkID, results)
 	if err != nil {
 		return nil, err
 	}
 
 	if es.autoHeal {
-		es.healDamagedShards(ctx, chunkID, origSize, shards, results)
+		healCtx, healCancel := es.opContext()
+		es.healDamagedShards(healCtx, chunkID, origSize, shards, results)
+		healCancel()
 	}
 
 	readBytes = int64(len(plaintext))
@@ -692,12 +699,32 @@ func (es *ErasureStore) StatChunk(chunkID string) (time.Time, bool) {
 	if !isValidChunkID(chunkID) {
 		return time.Time{}, false
 	}
+	newest, found, _ := es.statChunkTargets(chunkID)
+	return newest, found >= es.dataShards
+}
+
+// StatChunkForGC inspects all K+M targets for chunkID and distinguishes
+// unreachable peers from confirmed missing shards so GC never clears queue
+// entries during a peer outage or leaves < K orphaned shards behind.
+func (es *ErasureStore) StatChunkForGC(chunkID string) (time.Time, bool, error) {
+	if !isValidChunkID(chunkID) {
+		return time.Time{}, false, nil
+	}
+	newest, found, errs := es.statChunkTargets(chunkID)
+	if len(errs) > 0 {
+		return newest, found > 0, errors.Join(errs...)
+	}
+	return newest, found > 0, nil
+}
+
+func (es *ErasureStore) statChunkTargets(chunkID string) (time.Time, int, []error) {
 	ctx, cancel := es.opContext()
 	defer cancel()
 
 	type statResult struct {
 		mod time.Time
 		ok  bool
+		err error
 	}
 	res := make([]statResult, es.totalShards)
 	var wg sync.WaitGroup
@@ -706,16 +733,19 @@ func (es *ErasureStore) StatChunk(chunkID string) (time.Time, bool) {
 		go func(idx int, tgt ShardTarget) {
 			defer wg.Done()
 			mt, ok, err := tgt.StatShard(ctx, chunkID, idx)
-			if err == nil && ok {
-				res[idx] = statResult{mod: mt, ok: true}
-			}
+			res[idx] = statResult{mod: mt, ok: ok, err: err}
 		}(i, target)
 	}
 	wg.Wait()
 
 	found := 0
 	var newest time.Time
+	var errs []error
 	for _, r := range res {
+		if r.err != nil {
+			errs = append(errs, r.err)
+			continue
+		}
 		if !r.ok {
 			continue
 		}
@@ -724,7 +754,7 @@ func (es *ErasureStore) StatChunk(chunkID string) (time.Time, bool) {
 			newest = r.mod
 		}
 	}
-	return newest, found >= es.dataShards
+	return newest, found, errs
 }
 
 func (es *ErasureStore) RemoveStaleTempFiles(olderThan time.Time) (int, error) {
@@ -819,10 +849,9 @@ func (es *ErasureStore) InspectChunk(chunkID string) (ChunkHealth, error) {
 
 // HealChunk reconstructs and rewrites any missing or corrupt shards for chunkID.
 func (es *ErasureStore) HealChunk(chunkID string) (HealChunkResult, error) {
-	ctx, cancel := es.opContext()
-	defer cancel()
-
-	health, results, err := es.inspectChunkResults(ctx, chunkID)
+	inspectCtx, inspectCancel := es.opContext()
+	health, results, err := es.inspectChunkResults(inspectCtx, chunkID)
+	inspectCancel()
 	if err != nil {
 		return HealChunkResult{}, err
 	}
@@ -842,11 +871,15 @@ func (es *ErasureStore) HealChunk(chunkID string) (HealChunkResult, error) {
 	if err != nil {
 		return res, err
 	}
-	repaired, failed := es.healDamagedShards(ctx, chunkID, origSize, shards, results)
+	healCtx, healCancel := es.opContext()
+	repaired, failed := es.healDamagedShards(healCtx, chunkID, origSize, shards, results)
+	healCancel()
 	res.RepairedShards = repaired
 	res.FailedShards = failed
 
-	afterHealth, _, err := es.inspectChunkResults(ctx, chunkID)
+	verifyCtx, verifyCancel := es.opContext()
+	afterHealth, _, err := es.inspectChunkResults(verifyCtx, chunkID)
+	verifyCancel()
 	if err == nil {
 		res.StatusAfter = afterHealth.Status
 	}
