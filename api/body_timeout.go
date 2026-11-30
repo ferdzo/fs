@@ -64,4 +64,11 @@ func (r *deadlineRefreshReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+func (r *deadlineRefreshReader) Trailers() http.Header {
+	if tp, ok := r.inner.(interface{ Trailers() http.Header }); ok {
+		return tp.Trailers()
+	}
+	return nil
+}
+
 func (r *deadlineRefreshReader) Close() error { return r.inner.Close() }

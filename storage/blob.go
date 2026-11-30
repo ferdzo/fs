@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -219,9 +220,16 @@ func (bs *BlobStore) saveBlob(chunkID string, data []byte) error {
 	}
 
 	fullPath := filepath.Join(dir, chunkID)
-	if _, err := os.Stat(fullPath); err == nil {
-		success = true
-		return nil
+	if info, err := os.Stat(fullPath); err == nil {
+		if info.Size() == int64(len(data)) {
+			if existing, readErr := os.ReadFile(fullPath); readErr == nil && bytes.Equal(existing, data) {
+				success = true
+				return nil
+			}
+		}
+		// Existing disk chunk file is truncated, oversized, or corrupted: fall
+		// through to atomically overwrite it with verified bytes (BlobStore disk
+		// backend only).
 	} else if !os.IsNotExist(err) {
 		return err
 	}
@@ -251,7 +259,7 @@ func (bs *BlobStore) saveBlob(chunkID string, data []byte) error {
 	}
 
 	if err := os.Rename(tmpPath, fullPath); err != nil {
-		if _, statErr := os.Stat(fullPath); statErr == nil {
+		if existing, readErr := os.ReadFile(fullPath); readErr == nil && bytes.Equal(existing, data) {
 			success = true
 			return nil
 		}

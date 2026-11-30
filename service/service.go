@@ -313,6 +313,10 @@ func (s *ObjectService) CopyObjectVersionConditional(srcBucket, srcKey, srcVersi
 		s.testHookCopyAfterPin()
 	}
 
+	if err := s.verifyChunks(source.Chunks); err != nil {
+		return nil, err
+	}
+
 	now := time.Now().UTC()
 	manifest := &models.ObjectManifest{
 		Bucket:      dstBucket,
@@ -1007,12 +1011,39 @@ func (s *ObjectService) CompleteMultipartUpload(bucket, key, uploadID string, co
 		}
 	}
 
+	if err := s.verifyChunks(chunks); err != nil {
+		return nil, err
+	}
+
 	if err := s.metadata.CompleteMultipartUpload(uploadID, manifest, uuid.NewString(), now); err != nil {
 		return nil, multipartLifecycleError(err)
 	}
 
 	success = true
 	return manifest, nil
+}
+
+// verifyChunks verifies that every referenced chunk exists on disk and passes
+// content-addressed SHA-256 verification before metadata operations commit a
+// manifest referencing them (CopyObject, CompleteMultipartUpload).
+func (s *ObjectService) verifyChunks(chunks []string) error {
+	seen := make(map[string]struct{}, len(chunks))
+	for _, cid := range chunks {
+		if cid == "" {
+			continue
+		}
+		if _, ok := seen[cid]; ok {
+			continue
+		}
+		seen[cid] = struct{}{}
+		if _, err := s.blob.GetBlob(cid); err != nil {
+			if errors.Is(err, storage.ErrChunkMissing) {
+				return fmt.Errorf("%w: chunk %s", ErrChunkMissing, cid)
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *ObjectService) AbortMultipartUpload(bucket, key, uploadID string) error {
@@ -1131,16 +1162,34 @@ func (s *ObjectService) GarbageCollect() error {
 	if err != nil {
 		return err
 	}
+	fromQueue := make(map[string]struct{}, len(candidates))
+	for _, cid := range candidates {
+		fromQueue[cid] = struct{}{}
+	}
+	if lister, ok := s.blob.(interface{ ListChunks() ([]string, error) }); ok {
+		if diskChunks, listErr := lister.ListChunks(); listErr == nil {
+			for _, cid := range diskChunks {
+				if _, seen := fromQueue[cid]; seen {
+					continue
+				}
+				if refCount, refErr := s.metadata.ChunkRefCount(cid); refErr == nil && refCount == 0 {
+					candidates = append(candidates, cid)
+				}
+			}
+		}
+	}
 
 	if s.testHookAfterGCSnapshot != nil {
 		s.testHookAfterGCSnapshot()
 	}
 
-	clearFromQueue := make([]string, 0, len(candidates))
+	clearFromQueue := make([]string, 0, len(fromQueue))
 	for _, chunkID := range candidates {
 		mt, ok := s.blob.StatChunk(chunkID)
 		if !ok {
-			clearFromQueue = append(clearFromQueue, chunkID)
+			if _, queued := fromQueue[chunkID]; queued {
+				clearFromQueue = append(clearFromQueue, chunkID)
+			}
 			continue
 		}
 		if s.gcGrace > 0 && time.Since(mt) < s.gcGrace {
@@ -1171,7 +1220,9 @@ func (s *ObjectService) GarbageCollect() error {
 			continue
 		}
 		deletedChunks++
-		clearFromQueue = append(clearFromQueue, chunkID)
+		if _, queued := fromQueue[chunkID]; queued {
+			clearFromQueue = append(clearFromQueue, chunkID)
+		}
 	}
 	if len(clearFromQueue) > 0 {
 		if err := s.metadata.RemoveGCQueueEntries(clearFromQueue); err != nil {

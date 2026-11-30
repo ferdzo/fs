@@ -2,9 +2,12 @@ package api
 
 import (
 	"crypto/md5"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net/http"
@@ -93,11 +96,15 @@ func TestAWSChunkedReaderPassThroughForPlainPayload(t *testing.T) {
 func TestAWSChunkedReaderDecodesChunkedPayload(t *testing.T) {
 	t.Parallel()
 
+	goodSum := crc32.NewIEEE()
+	_, _ = goodSum.Write([]byte("Wikipedia"))
+	goodB64 := base64.StdEncoding.EncodeToString(goodSum.Sum(nil))
+
 	encoded := "" +
 		"4\r\nWiki\r\n" +
 		"5\r\npedia\r\n" +
 		"0\r\n" +
-		"x-amz-checksum-crc32:xxxx\r\n" +
+		"x-amz-checksum-crc32:" + goodB64 + "\r\n" +
 		"\r\n"
 
 	reader := newAWSChunkedDecodingReader(strings.NewReader(encoded))
@@ -109,6 +116,34 @@ func TestAWSChunkedReaderDecodesChunkedPayload(t *testing.T) {
 	}
 	if string(out) != "Wikipedia" {
 		t.Fatalf("decoded payload mismatch: got %q want %q", string(out), "Wikipedia")
+	}
+
+	// Malformed base64 trailer checksum is rejected as errInvalidDigest.
+	invalidEncoded := "" +
+		"4\r\nWiki\r\n" +
+		"5\r\npedia\r\n" +
+		"0\r\n" +
+		"x-amz-checksum-crc32:xxxx\r\n" +
+		"\r\n"
+	invalidReader := newAWSChunkedDecodingReader(strings.NewReader(invalidEncoded))
+	defer invalidReader.Close()
+	if _, err := io.ReadAll(invalidReader); !errors.Is(err, errInvalidDigest) {
+		t.Fatalf("malformed CRC32 trailer err = %v, want errInvalidDigest", err)
+	}
+
+	// Wrong 4-byte CRC32 value is rejected as errBadDigest.
+	var wrongRaw [4]byte
+	binary.BigEndian.PutUint32(wrongRaw[:], crc32.ChecksumIEEE([]byte("wrong")))
+	badEncoded := "" +
+		"4\r\nWiki\r\n" +
+		"5\r\npedia\r\n" +
+		"0\r\n" +
+		"x-amz-checksum-crc32:" + base64.StdEncoding.EncodeToString(wrongRaw[:]) + "\r\n" +
+		"\r\n"
+	badReader := newAWSChunkedDecodingReader(strings.NewReader(badEncoded))
+	defer badReader.Close()
+	if _, err := io.ReadAll(badReader); !errors.Is(err, errBadDigest) {
+		t.Fatalf("mismatched CRC32 trailer err = %v, want errBadDigest", err)
 	}
 }
 

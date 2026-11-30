@@ -108,6 +108,16 @@ var (
 		Code:    "EntityTooLarge",
 		Message: "Your proposed upload exceeds the maximum allowed size.",
 	}
+	s3ErrBadDigest = s3APIError{
+		Status:  http.StatusBadRequest,
+		Code:    "BadDigest",
+		Message: "The Content-MD5 or checksum value that you specified did not match what the server received.",
+	}
+	s3ErrInvalidDigest = s3APIError{
+		Status:  http.StatusBadRequest,
+		Code:    "InvalidDigest",
+		Message: "The Content-MD5 or checksum value that you specified is not valid.",
+	}
 	s3ErrTooManyDeleteObjects = s3APIError{
 		Status:  http.StatusBadRequest,
 		Code:    "MalformedXML",
@@ -243,6 +253,10 @@ func mapToS3Error(err error) s3APIError {
 		return s3ErrInvalidArgument
 	case errors.Is(err, auth.ErrInvalidPresign):
 		return s3ErrInvalidPresign
+	case errors.Is(err, errBadDigest):
+		return s3ErrBadDigest
+	case errors.Is(err, errInvalidDigest):
+		return s3ErrInvalidDigest
 	default:
 		return s3ErrInternal
 	}

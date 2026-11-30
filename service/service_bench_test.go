@@ -210,3 +210,88 @@ func BenchmarkCompleteMultipartUpload(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkCopyObjectLarge measures CopyObject on a 16 MiB (16 x 1 MiB unique
+// chunk) object, capturing the cost of verifyChunks re-reading and hashing
+// every referenced chunk before committing the copy manifest.
+func BenchmarkCopyObjectLarge(b *testing.B) {
+	const totalSize = 16 << 20
+	svc := newBenchService(b)
+	bucket := newBenchBucket(b, svc)
+
+	payload := benchPayload(totalSize)
+	if _, err := svc.PutObject(bucket, "src-large.bin", "application/octet-stream", bytes.NewReader(payload)); err != nil {
+		b.Fatalf("PutObject: %v", err)
+	}
+
+	b.SetBytes(totalSize)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		dstKey := "dst-large-" + strconv.Itoa(i)
+		if _, err := svc.CopyObject(bucket, "src-large.bin", bucket, dstKey); err != nil {
+			b.Fatalf("CopyObject: %v", err)
+		}
+	}
+}
+
+// BenchmarkCompleteMultipartUploadLarge measures CompleteMultipartUpload across
+// three parts totaling 16 MiB (16 unique 1 MiB on-disk chunks), exercising
+// verifyChunks re-read and SHA-256 verification across all unique chunks.
+func BenchmarkCompleteMultipartUploadLarge(b *testing.B) {
+	const (
+		key         = "multipart-large"
+		totalObject = 16 << 20
+	)
+	partSizes := []int{5 << 20, 5 << 20, 6 << 20}
+	svc := newBenchService(b)
+	bucket := newBenchBucket(b, svc)
+
+	seedUpload, err := svc.CreateMultipartUpload(bucket, key)
+	if err != nil {
+		b.Fatalf("CreateMultipartUpload(seed): %v", err)
+	}
+	completed := make([]models.CompletedPart, len(partSizes))
+	offset := 0
+	fullPayload := benchPayload(totalObject)
+	for i, sz := range partSizes {
+		etag, err := svc.UploadPart(bucket, key, seedUpload.UploadID, i+1, bytes.NewReader(fullPayload[offset:offset+sz]))
+		if err != nil {
+			b.Fatalf("UploadPart(seed %d): %v", i+1, err)
+		}
+		completed[i] = models.CompletedPart{PartNumber: i + 1, ETag: etag}
+		offset += sz
+	}
+	seedParts, err := svc.metadata.ListMultipartParts(seedUpload.UploadID)
+	if err != nil {
+		b.Fatalf("ListMultipartParts(seed): %v", err)
+	}
+	// Pin chunks via a sacrificial object before aborting seed so the chunks
+	// remain live while each iteration completes a distinct upload ID.
+	if _, err := svc.CompleteMultipartUpload(bucket, key, seedUpload.UploadID, completed); err != nil {
+		b.Fatalf("CompleteMultipartUpload(seed): %v", err)
+	}
+
+	uploadIDs := make([]string, b.N)
+	for i := range uploadIDs {
+		up, err := svc.CreateMultipartUpload(bucket, "large-"+strconv.Itoa(i))
+		if err != nil {
+			b.Fatalf("CreateMultipartUpload(%d): %v", i, err)
+		}
+		for _, part := range seedParts {
+			if err := svc.metadata.PutMultipartPart(up.UploadID, part, time.Now().UTC()); err != nil {
+				b.Fatalf("PutMultipartPart(%d): %v", i, err)
+			}
+		}
+		uploadIDs[i] = up.UploadID
+	}
+
+	b.SetBytes(totalObject)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := svc.CompleteMultipartUpload(bucket, "large-"+strconv.Itoa(i), uploadIDs[i], completed); err != nil {
+			b.Fatalf("CompleteMultipartUpload(%d): %v", i, err)
+		}
+	}
+}

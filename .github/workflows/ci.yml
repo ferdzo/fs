@@ -29,10 +29,15 @@ jobs:
           fi
 
       - name: Vet
-        run: go vet ./...
+        run: |
+          go vet ./...
+          go vet -C e2e ./...
 
       - name: Test (race)
         run: go test -race ./... -count=1
+
+      - name: Test (e2e)
+        run: go test -C e2e -count=1 ./...
 
       - name: Test (coverage)
         run: go test ./... -coverprofile=coverage.out -count=1

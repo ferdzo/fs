@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"net"
@@ -177,10 +178,7 @@ func testSigningKey(secret, date string) []byte {
 }
 
 // Small deterministic trailer used by the signed-streaming test helper.
-const (
-	checksumTrailerName  = "x-amz-checksum-crc32c"
-	checksumTrailerValue = "dGVzdA=="
-)
+const checksumTrailerName = "x-amz-checksum-crc32c"
 
 // signChunkedPutRequest turns req into a fully signed STREAMING-AWS4-HMAC-SHA256
 // PUT whose body is the aws-chunked encoding of chunks (optionally with a
@@ -210,6 +208,15 @@ func signChunkedPutRequest(t *testing.T, req *http.Request, secret string, chunk
 // x-amz-decoded-content-length, so tests can sign a stream whose declared
 // length disagrees with the bytes actually sent.
 func signChunkedPutRequestDeclared(t *testing.T, req *http.Request, secret string, chunks [][]byte, trailer bool, declaredDecodedLen int) {
+	t.Helper()
+	h := crc32.New(crc32.MakeTable(crc32.Castagnoli))
+	for _, chunk := range chunks {
+		_, _ = h.Write(chunk)
+	}
+	signChunkedPutRequestWithChecksum(t, req, secret, chunks, trailer, declaredDecodedLen, base64.StdEncoding.EncodeToString(h.Sum(nil)))
+}
+
+func signChunkedPutRequestWithChecksum(t *testing.T, req *http.Request, secret string, chunks [][]byte, trailer bool, declaredDecodedLen int, trailerValue string) {
 	t.Helper()
 	amzDate := time.Now().UTC().Format("20060102T150405Z")
 	date := amzDate[:8]
@@ -303,7 +310,7 @@ func signChunkedPutRequestDeclared(t *testing.T, req *http.Request, secret strin
 		// The trailer headers are covered by a separate TRAILER signature that
 		// chains from the terminal chunk signature. The canonical block is the
 		// lowercased-name:normalized-value line(s) with a trailing newline.
-		checksumLine := checksumTrailerName + ":" + checksumTrailerValue
+		checksumLine := checksumTrailerName + ":" + trailerValue
 		blockHash := sha256.Sum256([]byte(checksumLine + "\n"))
 		sts := strings.Join([]string{
 			"AWS4-HMAC-SHA256-TRAILER",
