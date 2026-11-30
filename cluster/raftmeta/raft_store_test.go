@@ -598,7 +598,7 @@ func TestRaftFSMStorageFailureTakesFollowerOutOfService(t *testing.T) {
 	}
 	commitIdx := leader.CommitIndex()
 	waitUntil(t, 5*time.Second, "victim replicate initial entries", func() bool {
-		return victim.AppliedIndex() >= commitIdx
+		return victim.AppliedIndex() >= commitIdx && victim.fsm.lastApplied.Load() >= commitIdx
 	})
 	if victim.FaultErr() != nil {
 		t.Fatalf("victim faulted after deterministic rejection: %v", victim.FaultErr())
