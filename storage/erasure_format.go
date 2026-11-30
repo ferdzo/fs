@@ -216,14 +216,14 @@ func verifyOrInitSlotMarker(root string, slot, dataShards, parityShards int) err
 	if err == nil {
 		var marker erasureSlotMarker
 		if jsonErr := json.Unmarshal(raw, &marker); jsonErr != nil {
-			return fmt.Errorf("corrupt slot marker %s: %w", markerPath, jsonErr)
+			return fmt.Errorf("%w: corrupt slot marker %s: %v", ErrSlotMismatch, markerPath, jsonErr)
 		}
 		if marker.Version != erasureSlotVersion {
-			return fmt.Errorf("unsupported slot marker version %d in %s", marker.Version, markerPath)
+			return fmt.Errorf("%w: unsupported slot marker version %d in %s", ErrSlotMismatch, marker.Version, markerPath)
 		}
 		if marker.Slot != slot || marker.DataShards != dataShards || marker.ParityShards != parityShards {
-			return fmt.Errorf("slot marker mismatch at %s: found slot=%d (%d+%d), configured slot=%d (%d+%d)",
-				markerPath, marker.Slot, marker.DataShards, marker.ParityShards, slot, dataShards, parityShards)
+			return fmt.Errorf("%w: slot marker mismatch at %s: found slot=%d (%d+%d), configured slot=%d (%d+%d)",
+				ErrSlotMismatch, markerPath, marker.Slot, marker.DataShards, marker.ParityShards, slot, dataShards, parityShards)
 		}
 		return nil
 	}

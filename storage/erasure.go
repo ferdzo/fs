@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/md5"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,8 +10,6 @@ import (
 	"fs/metrics"
 	"io"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -19,32 +18,41 @@ import (
 	"github.com/klauspost/reedsolomon"
 )
 
-const erasureBackendLabel = "erasure"
+const (
+	erasureBackendLabel   = "erasure"
+	defaultRequestTimeout = 15 * time.Second
+)
 
-// ErasureConfig configures a multi-path Reed-Solomon ChunkStore.
+// ErasureConfig configures a multi-target Reed-Solomon ChunkStore.
+// Callers may provide either local filesystem Paths (constructing
+// LocalShardTarget instances) or explicit Targets (for remote HTTP peers or
+// mixed local/remote deployments).
 type ErasureConfig struct {
-	Paths        []string
-	DataShards   int
-	ParityShards int
-	ChunkSize    int
-	AutoHeal     bool
-	StrictWrite  bool
+	Paths          []string
+	Targets        []ShardTarget
+	DataShards     int
+	ParityShards   int
+	ChunkSize      int
+	AutoHeal       bool
+	StrictWrite    bool
+	RequestTimeout time.Duration
 }
 
 // ErasureStore implements service.ChunkStore using Reed-Solomon (K data + M
-// parity) shards striped deterministically across len(Paths) == K+M storage roots.
+// parity) shards striped deterministically across len(Targets) == K+M targets.
 type ErasureStore struct {
-	paths        []string
+	targets      []ShardTarget
 	dataShards   int
 	parityShards int
 	totalShards  int
 	chunkSize    int
 	autoHeal     bool
 	strictWrite  bool
+	reqTimeout   time.Duration
 	encoder      reedsolomon.Encoder
 }
 
-// ChunkHealth summarizes the on-disk state of all K+M shards for one chunk.
+// ChunkHealth summarizes the state of all K+M shards for one chunk.
 type ChunkHealth struct {
 	ChunkID       string `json:"chunkId"`
 	Status        string `json:"status"` // healthy | degraded | unrecoverable | missing
@@ -94,10 +102,10 @@ type shardReadResult struct {
 	err    error
 }
 
-// NewErasureStore initializes a multi-path Reed-Solomon ChunkStore.
-// Up to ParityShards paths may be offline at startup unless StrictWrite is true.
-// Existing slot markers (.fs-erasure-slot.json) are verified strictly so
-// swapped disks or changed K/M geometry fail startup immediately.
+// NewErasureStore initializes a multi-target Reed-Solomon ChunkStore.
+// Up to ParityShards targets may be offline at startup unless StrictWrite is
+// true. Existing slot mismatches (ErrSlotMismatch) always fail startup so
+// swapped disks or peer URLs are caught immediately.
 func NewErasureStore(cfg ErasureConfig) (*ErasureStore, error) {
 	if cfg.DataShards < 1 || cfg.ParityShards < 1 || cfg.DataShards+cfg.ParityShards > 255 {
 		return nil, fmt.Errorf("invalid erasure geometry K=%d M=%d (require K>=1, M>=1, K+M<=255)",
@@ -106,28 +114,51 @@ func NewErasureStore(cfg ErasureConfig) (*ErasureStore, error) {
 	if cfg.ChunkSize <= 0 || cfg.ChunkSize > maxChunkSize {
 		return nil, fmt.Errorf("chunk size must be between 1 and %d bytes", maxChunkSize)
 	}
-	total := cfg.DataShards + cfg.ParityShards
-	if len(cfg.Paths) != total {
-		return nil, fmt.Errorf("erasure store requires %d paths (%d+%d), got %d",
-			total, cfg.DataShards, cfg.ParityShards, len(cfg.Paths))
+	if len(cfg.Paths) > 0 && len(cfg.Targets) > 0 {
+		return nil, errors.New("specify either erasure Paths or Targets, not both")
 	}
 
-	cleanedPaths := make([]string, total)
-	seen := make(map[string]int, total)
-	for i, raw := range cfg.Paths {
-		p := strings.TrimSpace(raw)
-		if p == "" {
-			return nil, fmt.Errorf("erasure path %d is empty", i)
+	total := cfg.DataShards + cfg.ParityShards
+	var targets []ShardTarget
+	if len(cfg.Targets) > 0 {
+		if len(cfg.Targets) != total {
+			return nil, fmt.Errorf("erasure store requires %d targets (%d+%d), got %d",
+				total, cfg.DataShards, cfg.ParityShards, len(cfg.Targets))
 		}
-		p = filepath.Clean(p)
-		if abs, err := filepath.Abs(p); err == nil {
-			p = abs
+		targets = make([]ShardTarget, total)
+		seen := make(map[string]int, total)
+		for i, t := range cfg.Targets {
+			if t == nil {
+				return nil, fmt.Errorf("erasure target %d is nil", i)
+			}
+			id := strings.TrimSpace(t.ID())
+			if id == "" {
+				return nil, fmt.Errorf("erasure target %d has empty ID", i)
+			}
+			if prev, dup := seen[id]; dup {
+				return nil, fmt.Errorf("duplicate erasure target %q at slots %d and %d", id, prev, i)
+			}
+			seen[id] = i
+			targets[i] = t
 		}
-		if prev, dup := seen[p]; dup {
-			return nil, fmt.Errorf("duplicate erasure path %q at slots %d and %d", p, prev, i)
+	} else {
+		if len(cfg.Paths) != total {
+			return nil, fmt.Errorf("erasure store requires %d paths (%d+%d), got %d",
+				total, cfg.DataShards, cfg.ParityShards, len(cfg.Paths))
 		}
-		seen[p] = i
-		cleanedPaths[i] = p
+		targets = make([]ShardTarget, total)
+		seen := make(map[string]int, total)
+		for i, raw := range cfg.Paths {
+			lt, err := NewLocalShardTarget(raw)
+			if err != nil {
+				return nil, fmt.Errorf("erasure path %d: %w", i, err)
+			}
+			if prev, dup := seen[lt.ID()]; dup {
+				return nil, fmt.Errorf("duplicate erasure path %q at slots %d and %d", lt.ID(), prev, i)
+			}
+			seen[lt.ID()] = i
+			targets[i] = lt
+		}
 	}
 
 	enc, err := reedsolomon.New(cfg.DataShards, cfg.ParityShards)
@@ -135,40 +166,63 @@ func NewErasureStore(cfg ErasureConfig) (*ErasureStore, error) {
 		return nil, err
 	}
 
+	reqTimeout := cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = defaultRequestTimeout
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+	defer cancel()
+
+	prepareErrs := make([]error, total)
+	var wg sync.WaitGroup
+	for slot, target := range targets {
+		wg.Add(1)
+		go func(idx int, tgt ShardTarget) {
+			defer wg.Done()
+			prepareErrs[idx] = tgt.PrepareSlot(ctx, idx, cfg.DataShards, cfg.ParityShards)
+		}(slot, target)
+	}
+	wg.Wait()
+
 	accessible := 0
-	for slot, root := range cleanedPaths {
-		blobDir := filepath.Join(root, blobRoot)
-		if err := os.MkdirAll(blobDir, 0o755); err != nil {
-			if cfg.StrictWrite {
-				return nil, fmt.Errorf("erasure root %d (%s) unavailable: %w", slot, root, err)
-			}
-			slog.Warn("erasure_root_unavailable", "slot", slot, "path", root, "error", err)
+	for slot, err := range prepareErrs {
+		if err == nil {
+			accessible++
 			continue
 		}
-		if err := verifyOrInitSlotMarker(root, slot, cfg.DataShards, cfg.ParityShards); err != nil {
-			// A slot/geometry mismatch must fail even in degraded mode to avoid silent disk swaps.
+		if errors.Is(err, ErrSlotMismatch) {
+			// Slot/geometry mismatches fail even in degraded mode to prevent silent swaps.
 			return nil, err
 		}
-		accessible++
+		if cfg.StrictWrite {
+			return nil, fmt.Errorf("erasure target %d (%s) unavailable: %w", slot, targets[slot].ID(), err)
+		}
+		slog.Warn("erasure_target_unavailable", "slot", slot, "target", targets[slot].ID(), "error", err)
 	}
 
 	if cfg.StrictWrite && accessible < total {
-		return nil, fmt.Errorf("strict erasure mode requires all %d paths accessible, only %d ready", total, accessible)
+		return nil, fmt.Errorf("strict erasure mode requires all %d targets accessible, only %d ready", total, accessible)
 	}
 	if accessible < cfg.DataShards {
-		return nil, fmt.Errorf("erasure store requires at least %d accessible paths to operate, got %d", cfg.DataShards, accessible)
+		return nil, fmt.Errorf("erasure store requires at least %d accessible targets to operate, got %d", cfg.DataShards, accessible)
 	}
 
 	return &ErasureStore{
-		paths:        cleanedPaths,
+		targets:      targets,
 		dataShards:   cfg.DataShards,
 		parityShards: cfg.ParityShards,
 		totalShards:  total,
 		chunkSize:    cfg.ChunkSize,
 		autoHeal:     cfg.AutoHeal,
 		strictWrite:  cfg.StrictWrite,
+		reqTimeout:   reqTimeout,
 		encoder:      enc,
 	}, nil
+}
+
+func (es *ErasureStore) opContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), es.reqTimeout)
 }
 
 func (es *ErasureStore) IngestStreamWithSizes(stream io.Reader, onChunk func(chunkID string) error) ([]string, []int64, int64, string, error) {
@@ -278,14 +332,31 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		return fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 
+	ctx, cancel := es.opContext()
+	defer cancel()
+
+	present := make([]bool, es.totalShards)
+	var statWG sync.WaitGroup
+	for i, target := range es.targets {
+		statWG.Add(1)
+		go func(idx int, tgt ShardTarget) {
+			defer statWG.Done()
+			_, ok, err := tgt.StatShard(ctx, chunkID, idx)
+			if err == nil && ok {
+				present[idx] = true
+			}
+		}(i, target)
+	}
+	statWG.Wait()
+
 	needWrite := make([]bool, es.totalShards)
 	alreadyPresent := 0
-	for i, root := range es.paths {
-		if _, err := os.Stat(erasureShardPath(root, chunkID, i)); err == nil {
+	for i := 0; i < es.totalShards; i++ {
+		if present[i] {
 			alreadyPresent++
-			continue
+		} else {
+			needWrite[i] = true
 		}
-		needWrite[i] = true
 	}
 	if alreadyPresent == es.totalShards {
 		success = true
@@ -308,10 +379,7 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		go func(idx int) {
 			defer wg.Done()
 			frame := encodeShardFrame(es.dataShards, es.parityShards, idx, origSize, shards[idx])
-			shardPath := erasureShardPath(es.paths[idx], chunkID, idx)
-			dir := filepath.Dir(shardPath)
-			tmpPattern := erasureShardFileName(chunkID, idx) + ".tmp-*"
-			writeErrs[idx] = writeFileAtomic(dir, tmpPattern, shardPath, frame)
+			writeErrs[idx] = es.targets[idx].PutShard(ctx, chunkID, idx, frame)
 		}(i)
 	}
 	wg.Wait()
@@ -381,8 +449,11 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 
+	ctx, cancel := es.opContext()
+	defer cancel()
+
 	results := make([]shardReadResult, es.totalShards)
-	es.readShardRange(chunkID, 0, es.dataShards, results)
+	es.readShardRange(ctx, chunkID, 0, es.dataShards, results)
 
 	if data, ok := es.tryAssembleDataFastPath(chunkID, results[:es.dataShards]); ok {
 		readBytes = int64(len(data))
@@ -391,14 +462,14 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 	}
 
 	// Read parity shards too so we can reconstruct and optionally auto-heal.
-	es.readShardRange(chunkID, es.dataShards, es.totalShards, results)
+	es.readShardRange(ctx, chunkID, es.dataShards, es.totalShards, results)
 	plaintext, shards, origSize, err := reconstructChunkFromResults(es.encoder, es.dataShards, es.parityShards, chunkID, results)
 	if err != nil {
 		return nil, err
 	}
 
 	if es.autoHeal {
-		es.healDamagedShards(chunkID, origSize, shards, results)
+		es.healDamagedShards(ctx, chunkID, origSize, shards, results)
 	}
 
 	readBytes = int64(len(plaintext))
@@ -406,24 +477,23 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 	return plaintext, nil
 }
 
-func (es *ErasureStore) readShardRange(chunkID string, startIdx, endIdx int, results []shardReadResult) {
+func (es *ErasureStore) readShardRange(ctx context.Context, chunkID string, startIdx, endIdx int, results []shardReadResult) {
 	var wg sync.WaitGroup
 	for i := startIdx; i < endIdx; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx] = readAndVerifyShard(es.paths[idx], chunkID, idx, es.dataShards, es.parityShards)
+			results[idx] = readAndVerifyShardFromTarget(ctx, es.targets[idx], chunkID, idx, es.dataShards, es.parityShards)
 		}(i)
 	}
 	wg.Wait()
 }
 
-func readAndVerifyShard(root, chunkID string, expectedIdx, expectedK, expectedM int) shardReadResult {
+func readAndVerifyShardFromTarget(ctx context.Context, target ShardTarget, chunkID string, expectedIdx, expectedK, expectedM int) shardReadResult {
 	res := shardReadResult{index: expectedIdx}
-	path := erasureShardPath(root, chunkID, expectedIdx)
-	raw, err := os.ReadFile(path)
+	raw, err := target.GetShard(ctx, chunkID, expectedIdx)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, ErrShardNotFound) {
 			res.status = shardMissing
 			res.err = err
 			return res
@@ -563,7 +633,7 @@ func reconstructChunkFromResults(enc reedsolomon.Encoder, k, m int, chunkID stri
 	return plaintext, shards, chosenDims.origSize, nil
 }
 
-func (es *ErasureStore) healDamagedShards(chunkID string, origSize uint64, shards [][]byte, results []shardReadResult) ([]int, []int) {
+func (es *ErasureStore) healDamagedShards(ctx context.Context, chunkID string, origSize uint64, shards [][]byte, results []shardReadResult) ([]int, []int) {
 	var repaired []int
 	var failed []int
 	var mu sync.Mutex
@@ -578,12 +648,11 @@ func (es *ErasureStore) healDamagedShards(chunkID string, origSize uint64, shard
 		go func(idx int) {
 			defer wg.Done()
 			frame := encodeShardFrame(es.dataShards, es.parityShards, idx, origSize, shards[idx])
-			shardPath := erasureShardPath(es.paths[idx], chunkID, idx)
-			err := writeFileAtomic(filepath.Dir(shardPath), erasureShardFileName(chunkID, idx)+".tmp-*", shardPath, frame)
+			err := es.targets[idx].PutShard(ctx, chunkID, idx, frame)
 			mu.Lock()
 			if err != nil {
 				failed = append(failed, idx)
-				slog.Warn("erasure_auto_heal_failed", "chunk_id", chunkID, "slot", idx, "path", shardPath, "error", err)
+				slog.Warn("erasure_auto_heal_failed", "chunk_id", chunkID, "slot", idx, "target", es.targets[idx].ID(), "error", err)
 			} else {
 				repaired = append(repaired, idx)
 			}
@@ -600,65 +669,73 @@ func (es *ErasureStore) DeleteBlob(chunkID string) error {
 	if !isValidChunkID(chunkID) {
 		return fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
-	var errs []error
-	for i, root := range es.paths {
-		err := os.Remove(erasureShardPath(root, chunkID, i))
-		if err != nil && !os.IsNotExist(err) {
-			errs = append(errs, err)
-		}
+	ctx, cancel := es.opContext()
+	defer cancel()
+
+	errs := make([]error, es.totalShards)
+	var wg sync.WaitGroup
+	for i, target := range es.targets {
+		wg.Add(1)
+		go func(idx int, tgt ShardTarget) {
+			defer wg.Done()
+			errs[idx] = tgt.DeleteShard(ctx, chunkID, idx)
+		}(i, target)
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
 // StatChunk returns the newest shard modification time and reports whether at
-// least K shards exist on disk so reads/ranges preflight accurately even when
-// up to M shards are degraded.
+// least K shards exist on configured targets so reads/ranges preflight accurately
+// even when up to M targets are degraded.
 func (es *ErasureStore) StatChunk(chunkID string) (time.Time, bool) {
 	if !isValidChunkID(chunkID) {
 		return time.Time{}, false
 	}
+	ctx, cancel := es.opContext()
+	defer cancel()
+
+	type statResult struct {
+		mod time.Time
+		ok  bool
+	}
+	res := make([]statResult, es.totalShards)
+	var wg sync.WaitGroup
+	for i, target := range es.targets {
+		wg.Add(1)
+		go func(idx int, tgt ShardTarget) {
+			defer wg.Done()
+			mt, ok, err := tgt.StatShard(ctx, chunkID, idx)
+			if err == nil && ok {
+				res[idx] = statResult{mod: mt, ok: true}
+			}
+		}(i, target)
+	}
+	wg.Wait()
+
 	found := 0
 	var newest time.Time
-	for i, root := range es.paths {
-		info, err := os.Stat(erasureShardPath(root, chunkID, i))
-		if err != nil {
+	for _, r := range res {
+		if !r.ok {
 			continue
 		}
 		found++
-		if info.ModTime().After(newest) {
-			newest = info.ModTime()
+		if r.mod.After(newest) {
+			newest = r.mod
 		}
 	}
 	return newest, found >= es.dataShards
 }
 
 func (es *ErasureStore) RemoveStaleTempFiles(olderThan time.Time) (int, error) {
+	ctx, cancel := es.opContext()
+	defer cancel()
+
 	removed := 0
 	var errs []error
-	for _, root := range es.paths {
-		blobDir := filepath.Join(root, blobRoot)
-		err := filepath.WalkDir(blobDir, func(path string, entry os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				if os.IsNotExist(walkErr) {
-					return nil
-				}
-				return walkErr
-			}
-			if entry.IsDir() || !entry.Type().IsRegular() || !isErasureTempName(entry.Name()) {
-				return nil
-			}
-			info, err := entry.Info()
-			if err != nil {
-				return nil
-			}
-			if !info.ModTime().Before(olderThan) {
-				return nil
-			}
-			if err := os.Remove(path); err == nil {
-				removed++
-			}
-			return nil
-		})
+	for _, target := range es.targets {
+		n, err := target.RemoveStaleTempFiles(ctx, olderThan)
+		removed += n
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -666,30 +743,21 @@ func (es *ErasureStore) RemoveStaleTempFiles(olderThan time.Time) (int, error) {
 	return removed, errors.Join(errs...)
 }
 
-// ListChunks returns all unique chunk IDs that have at least one shard file
-// present on any configured path.
+// ListChunks returns all unique chunk IDs that have at least one shard
+// present on any configured target.
 func (es *ErasureStore) ListChunks() ([]string, error) {
+	ctx, cancel := es.opContext()
+	defer cancel()
+
 	seen := make(map[string]struct{})
 	var errs []error
-	for _, root := range es.paths {
-		blobDir := filepath.Join(root, blobRoot)
-		err := filepath.WalkDir(blobDir, func(_ string, entry os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				if os.IsNotExist(walkErr) {
-					return nil
-				}
-				return walkErr
-			}
-			if entry.IsDir() {
-				return nil
-			}
-			if chunkID, _, ok := parseErasureShardFileName(entry.Name()); ok {
-				seen[chunkID] = struct{}{}
-			}
-			return nil
-		})
-		if err != nil && !os.IsNotExist(err) {
+	for _, target := range es.targets {
+		ids, err := target.ListChunks(ctx)
+		if err != nil {
 			errs = append(errs, err)
+		}
+		for _, id := range ids {
+			seen[id] = struct{}{}
 		}
 	}
 	out := make([]string, 0, len(seen))
@@ -700,12 +768,12 @@ func (es *ErasureStore) ListChunks() ([]string, error) {
 	return out, errors.Join(errs...)
 }
 
-func (es *ErasureStore) inspectChunkResults(chunkID string) (ChunkHealth, []shardReadResult, error) {
+func (es *ErasureStore) inspectChunkResults(ctx context.Context, chunkID string) (ChunkHealth, []shardReadResult, error) {
 	if !isValidChunkID(chunkID) {
 		return ChunkHealth{}, nil, fmt.Errorf("invalid chunk id: %q", chunkID)
 	}
 	results := make([]shardReadResult, es.totalShards)
-	es.readShardRange(chunkID, 0, es.totalShards, results)
+	es.readShardRange(ctx, chunkID, 0, es.totalShards, results)
 
 	health := ChunkHealth{ChunkID: chunkID}
 	validCount := 0
@@ -741,15 +809,20 @@ func (es *ErasureStore) inspectChunkResults(chunkID string) (ChunkHealth, []shar
 	return health, results, nil
 }
 
-// InspectChunk verifies all K+M shards for chunkID without modifying disk state.
+// InspectChunk verifies all K+M shards for chunkID without modifying target state.
 func (es *ErasureStore) InspectChunk(chunkID string) (ChunkHealth, error) {
-	health, _, err := es.inspectChunkResults(chunkID)
+	ctx, cancel := es.opContext()
+	defer cancel()
+	health, _, err := es.inspectChunkResults(ctx, chunkID)
 	return health, err
 }
 
 // HealChunk reconstructs and rewrites any missing or corrupt shards for chunkID.
 func (es *ErasureStore) HealChunk(chunkID string) (HealChunkResult, error) {
-	health, results, err := es.inspectChunkResults(chunkID)
+	ctx, cancel := es.opContext()
+	defer cancel()
+
+	health, results, err := es.inspectChunkResults(ctx, chunkID)
 	if err != nil {
 		return HealChunkResult{}, err
 	}
@@ -769,11 +842,11 @@ func (es *ErasureStore) HealChunk(chunkID string) (HealChunkResult, error) {
 	if err != nil {
 		return res, err
 	}
-	repaired, failed := es.healDamagedShards(chunkID, origSize, shards, results)
+	repaired, failed := es.healDamagedShards(ctx, chunkID, origSize, shards, results)
 	res.RepairedShards = repaired
 	res.FailedShards = failed
 
-	afterHealth, _, err := es.inspectChunkResults(chunkID)
+	afterHealth, _, err := es.inspectChunkResults(ctx, chunkID)
 	if err == nil {
 		res.StatusAfter = afterHealth.Status
 	}
@@ -783,7 +856,7 @@ func (es *ErasureStore) HealChunk(chunkID string) (HealChunkResult, error) {
 	return res, nil
 }
 
-// ScrubAndHeal checks chunkIDs (or all discovered on-disk chunks when chunkIDs
+// ScrubAndHeal checks chunkIDs (or all discovered chunks when chunkIDs
 // is nil/empty), optionally repairs degraded chunks, and returns a summary.
 func (es *ErasureStore) ScrubAndHeal(repair bool, chunkIDs []string) (*ScrubReport, error) {
 	var listErr error
@@ -803,14 +876,21 @@ func (es *ErasureStore) ScrubAndHeal(repair bool, chunkIDs []string) (*ScrubRepo
 		chunkIDs = unique
 	}
 
+	targetIDs := make([]string, len(es.targets))
+	for i, target := range es.targets {
+		targetIDs[i] = target.ID()
+	}
+
 	report := &ScrubReport{
 		DataShards:   es.dataShards,
 		ParityShards: es.parityShards,
-		Paths:        append([]string(nil), es.paths...),
+		Paths:        targetIDs,
 	}
 	for _, chunkID := range chunkIDs {
-		health, results, err := es.inspectChunkResults(chunkID)
+		ctx, cancel := es.opContext()
+		health, results, err := es.inspectChunkResults(ctx, chunkID)
 		if err != nil {
+			cancel()
 			return report, err
 		}
 		report.CheckedChunks++
@@ -822,12 +902,13 @@ func (es *ErasureStore) ScrubAndHeal(repair bool, chunkIDs []string) (*ScrubRepo
 			if repair {
 				_, shards, origSize, recErr := reconstructChunkFromResults(es.encoder, es.dataShards, es.parityShards, chunkID, results)
 				if recErr == nil {
-					_, failed := es.healDamagedShards(chunkID, origSize, shards, results)
-					after, _, afterErr := es.inspectChunkResults(chunkID)
+					_, failed := es.healDamagedShards(ctx, chunkID, origSize, shards, results)
+					after, _, afterErr := es.inspectChunkResults(ctx, chunkID)
 					if afterErr == nil && after.Status == "healthy" && len(failed) == 0 {
 						report.HealedChunks++
 						report.HealthyChunks++
 						report.DegradedChunks--
+						cancel()
 						continue
 					}
 					if afterErr == nil {
@@ -843,6 +924,7 @@ func (es *ErasureStore) ScrubAndHeal(repair bool, chunkIDs []string) (*ScrubRepo
 			report.MissingCount++
 			report.Issues = append(report.Issues, health)
 		}
+		cancel()
 	}
 	return report, listErr
 }
