@@ -40,6 +40,7 @@ type Handler struct {
 	bodyReadTimeout time.Duration
 	peerHandler     http.Handler
 	healthCheck     func() error
+	leaderForwarder *LeaderForwarder
 }
 
 const (
@@ -99,6 +100,12 @@ func (h *Handler) SetHealthCheck(fn func() error) {
 	h.healthCheck = fn
 }
 
+// SetLeaderForwarder enables transparent HTTP forwarding from Raft followers
+// to the current Raft leader.
+func (h *Handler) SetLeaderForwarder(forwarder *LeaderForwarder) {
+	h.leaderForwarder = forwarder
+}
+
 // s3Recoverer converts handler panics into S3-style XML InternalError
 // responses; plain-text 500s break AWS SDK error parsing.
 func s3Recoverer(next http.Handler) http.Handler {
@@ -122,6 +129,9 @@ func s3Recoverer(next http.Handler) http.Handler {
 func (h *Handler) setupRoutes() {
 	h.router.Use(bodyReadTimeoutMiddleware(h.bodyReadTimeout))
 	h.router.Use(logging.HTTPMiddleware(h.logger, h.logConfig))
+	if h.leaderForwarder != nil {
+		h.router.Use(h.leaderForwarder.Middleware)
+	}
 	h.router.Use(auth.Middleware(h.authSvc, h.logger, h.logConfig.Audit, writeMappedS3Error))
 
 	h.router.Get("/healthz", h.handleHealth)

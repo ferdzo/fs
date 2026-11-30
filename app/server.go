@@ -159,6 +159,17 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 		handler.SetHealthCheck(func() error {
 			return raftStore.FaultErr()
 		})
+		peerHTTPURLs := make(map[string]string, len(config.ClusterPeers))
+		for _, peer := range config.ClusterPeers {
+			peerHTTPURLs[peer.ID] = peer.HTTPAddr
+		}
+		forwarder, err := api.NewLeaderForwarder(raftStore, peerHTTPURLs, logger)
+		if err != nil {
+			_ = metaStore.Close()
+			logger.Error("failed_to_initialize_leader_forwarder", "error", err)
+			return err
+		}
+		handler.SetLeaderForwarder(forwarder)
 	}
 
 	var peerSrv *http.Server

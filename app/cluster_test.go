@@ -347,3 +347,166 @@ func TestThreeNodeClusterDedicatedPeerBind(t *testing.T) {
 		t.Fatalf("GET status=%d len=%d, want 200 len=%d", getResp.StatusCode, len(got), len(payload))
 	}
 }
+
+func TestThreeNodeClusterFollowerForwardingAndLeaderFailover(t *testing.T) {
+	const secret = "forward-test-secret"
+	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	peers := make([]utils.ClusterPeer, 3)
+	dataDirs := make([]string, 3)
+	for i := range 3 {
+		peers[i] = utils.ClusterPeer{
+			ID:       fmt.Sprintf("node-%d", i+1),
+			HTTPAddr: fmt.Sprintf("http://127.0.0.1:%d", httpPorts[i]),
+			RaftAddr: fmt.Sprintf("127.0.0.1:%d", raftPorts[i]),
+		}
+		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
+	}
+
+	nodeCtxs := make([]context.Context, 3)
+	nodeCancels := make([]context.CancelFunc, 3)
+	errChs := make([]chan error, 3)
+	for i := range 3 {
+		nodeCtxs[i], nodeCancels[i] = context.WithCancel(context.Background())
+		errChs[i] = make(chan error, 1)
+		cfg := &utils.Config{
+			DataPath:                  dataDirs[i],
+			Address:                   "127.0.0.1",
+			Port:                      httpPorts[i],
+			MetricsPort:               0,
+			ChunkSize:                 32 * 1024,
+			MaxObjectUploadBytes:      64 * 1024 * 1024,
+			LogLevel:                  "error",
+			LogFormat:                 "text",
+			AuditLog:                  false,
+			BodyReadTimeoutSeconds:    30,
+			GcInterval:                time.Hour,
+			GcGrace:                   0,
+			GcEnabled:                 false,
+			MultipartCleanupRetention: time.Hour,
+			AdminAPIEnabled:           false,
+			StorageBackend:            "erasure",
+			ErasureDataShards:         2,
+			ErasureParityShards:       1,
+			ErasureAutoHeal:           true,
+			ClusterEnabled:            true,
+			ClusterNodeID:             peers[i].ID,
+			ClusterSecret:             secret,
+			ClusterRaftBind:           peers[i].RaftAddr,
+			ClusterBootstrap:          true,
+			ClusterPeers:              peers,
+			ClusterPeerTimeout:        5 * time.Second,
+			ClusterRaftApplyTimeout:   5 * time.Second,
+		}
+		go func(idx int, c *utils.Config) {
+			errChs[idx] <- app.RunServerWithConfig(nodeCtxs[idx], c)
+		}(i, cfg)
+	}
+
+	stopped := make([]bool, 3)
+	t.Cleanup(func() {
+		for i := range 3 {
+			nodeCancels[i]()
+		}
+		for i := range 3 {
+			if stopped[i] {
+				continue
+			}
+			select {
+			case err := <-errChs[i]:
+				if err != nil {
+					t.Errorf("node-%d exited with error: %v", i+1, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Errorf("timed out waiting for node-%d shutdown", i+1)
+			}
+		}
+	})
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		req, _ := http.NewRequest(http.MethodPut, peers[0].HTTPAddr+"/fwd-bkt", nil)
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for PUT /fwd-bkt via node-1 to succeed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	payload := bytes.Repeat([]byte("forwarded-cluster-stream-"), 3000)
+	putReq, _ := http.NewRequest(http.MethodPut, peers[1].HTTPAddr+"/fwd-bkt/obj.bin", bytes.NewReader(payload))
+	putReq.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT via node-2: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT via node-2 status = %d, want 200", putResp.StatusCode)
+	}
+
+	getResp, err := client.Get(peers[2].HTTPAddr + "/fwd-bkt/obj.bin")
+	if err != nil {
+		t.Fatalf("GET via node-3: %v", err)
+	}
+	got, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("GET via node-3 status=%d len=%d, want 200 len=%d", getResp.StatusCode, len(got), len(payload))
+	}
+
+	nodeCancels[0]()
+	stopped[0] = true
+	select {
+	case err := <-errChs[0]:
+		if err != nil {
+			t.Fatalf("node-1 shutdown error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for node-1 shutdown")
+	}
+
+	payload2 := bytes.Repeat([]byte("after-failover-write-"), 2000)
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		req, _ := http.NewRequest(http.MethodPut, peers[1].HTTPAddr+"/fwd-bkt/after.bin", bytes.NewReader(payload2))
+		req.Header.Set("Content-Length", strconv.Itoa(len(payload2)))
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for PUT after node-1 failover")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	for name, want := range map[string][]byte{
+		"obj.bin":   payload,
+		"after.bin": payload2,
+	} {
+		resp, err := client.Get(peers[2].HTTPAddr + "/fwd-bkt/" + name)
+		if err != nil {
+			t.Fatalf("GET %s via node-3 after failover: %v", name, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(body, want) {
+			t.Fatalf("GET %s via node-3 status=%d len=%d, want 200 len=%d", name, resp.StatusCode, len(body), len(want))
+		}
+	}
+}
