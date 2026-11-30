@@ -16,7 +16,10 @@ import (
 )
 
 type MetadataHandler struct {
-	db *bbolt.DB
+	db               *bbolt.DB
+	dbPath           string
+	pendingRaftIndex uint64
+	pendingRaftUsed  bool
 }
 
 var systemIndex = []byte("__SYSTEM_BUCKETS__")
@@ -98,57 +101,34 @@ func NewMetadataHandler(dbPath string) (*MetadataHandler, error) {
 		return nil, err
 	}
 	db.MaxBatchDelay = 2 * time.Millisecond
-	h := &MetadataHandler{db: db}
+	h := &MetadataHandler{db: db, dbPath: dbPath}
 
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(systemIndex)
-		return err
-	})
-	if err != nil {
+	if err := h.initMetadataDB(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(multipartUploadIndex)
-		return err
-	})
-	if err != nil {
-		_ = db.Close()
-		return nil, err
+
+	return h, nil
+}
+
+func (h *MetadataHandler) initMetadataDB() error {
+	for _, bucket := range [][]byte{
+		systemIndex,
+		multipartUploadIndex,
+		multipartUploadPartsIndex,
+		authIdentitiesIndex,
+		authPoliciesIndex,
+		multipartUploadKeyIndex,
+	} {
+		err := h.updateDirect(func(tx *bbolt.Tx) error {
+			_, err := tx.CreateBucketIfNotExists(bucket)
+			return err
+		})
+		if err != nil {
+			return err
+		}
 	}
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(multipartUploadPartsIndex)
-		return err
-	})
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(authIdentitiesIndex)
-		return err
-	})
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(authPoliciesIndex)
-		return err
-	})
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(multipartUploadKeyIndex)
-		return err
-	})
-	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	err = h.updateDirect(func(tx *bbolt.Tx) error {
+	err := h.updateDirect(func(tx *bbolt.Tx) error {
 		for _, name := range [][]byte{versionIndex, versionOrderIndex, bucketStateIndex} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
@@ -157,8 +137,7 @@ func NewMetadataHandler(dbPath string) (*MetadataHandler, error) {
 		return nil
 	})
 	if err != nil {
-		_ = db.Close()
-		return nil, err
+		return err
 	}
 	// Backfill the key-ordered index from records written before it existed.
 	// Only pending uploads are listed, so only those need indexing. This runs
@@ -182,15 +161,9 @@ func NewMetadataHandler(dbPath string) (*MetadataHandler, error) {
 		})
 	})
 	if err != nil {
-		_ = db.Close()
-		return nil, err
+		return err
 	}
-	if err = h.updateDirect(initChunkRefsTx); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-
-	return h, nil
+	return h.updateDirect(initChunkRefsTx)
 }
 
 // NewReadOnlyMetadataHandler opens an existing metadata database in read-only
@@ -204,7 +177,7 @@ func NewReadOnlyMetadataHandler(dbPath string) (*MetadataHandler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &MetadataHandler{db: db}, nil
+	return &MetadataHandler{db: db, dbPath: dbPath}, nil
 }
 
 func isValidBucketName(bucketName string) bool {
@@ -246,7 +219,20 @@ func (h *MetadataHandler) view(fn func(tx *bbolt.Tx) error) error {
 
 func (h *MetadataHandler) update(fn func(tx *bbolt.Tx) error) error {
 	start := time.Now()
-	err := h.db.Batch(fn)
+	var err error
+	if idx := h.pendingRaftIndex; idx > 0 {
+		err = h.db.Update(func(tx *bbolt.Tx) error {
+			if err := fn(tx); err != nil {
+				return err
+			}
+			return writeAppliedRaftIndexTx(tx, idx)
+		})
+		if err == nil {
+			h.pendingRaftUsed = true
+		}
+	} else {
+		err = h.db.Batch(fn)
+	}
 	metrics.Default.ObserveMetadataTx("update", time.Since(start), err == nil)
 	return err
 }
