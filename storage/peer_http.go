@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -377,37 +378,49 @@ func (p *HTTPPeerTarget) ID() string {
 	return p.baseURL
 }
 
+func isStaleConnErr(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET)
+}
+
 func (p *HTTPPeerTarget) do(ctx context.Context, method, path string, body []byte, contentType string, maxRespBytes int64) (*http.Response, []byte, error) {
-	var bodyReader io.Reader
-	if body != nil {
-		bodyReader = bytes.NewReader(body)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, bodyReader)
-	if err != nil {
-		return nil, nil, err
-	}
-	if body != nil {
-		req.ContentLength = int64(len(body))
-	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	signPeerRequest(req, body, p.secret, p.now())
+	// All peer shard RPCs are idempotent. Retry once if an idle keep-alive
+	// connection was closed/reset by a restarting peer on the same host:port.
+	for attempt := range 2 {
+		var bodyReader io.Reader
+		if body != nil {
+			bodyReader = bytes.NewReader(body)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, p.baseURL+path, bodyReader)
+		if err != nil {
+			return nil, nil, err
+		}
+		if body != nil {
+			req.ContentLength = int64(len(body))
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		signPeerRequest(req, body, p.secret, p.now())
 
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer resp.Body.Close()
+		resp, err := p.client.Do(req)
+		if err != nil {
+			if attempt == 0 && ctx.Err() == nil && isStaleConnErr(err) {
+				continue
+			}
+			return nil, nil, err
+		}
 
-	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
-	if readErr != nil {
-		return resp, nil, readErr
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return resp, nil, readErr
+		}
+		if int64(len(respBody)) > maxRespBytes {
+			return resp, nil, fmt.Errorf("peer %s response exceeded limit of %d bytes", p.baseURL, maxRespBytes)
+		}
+		return resp, respBody, nil
 	}
-	if int64(len(respBody)) > maxRespBytes {
-		return resp, nil, fmt.Errorf("peer %s response exceeded limit of %d bytes", p.baseURL, maxRespBytes)
-	}
-	return resp, respBody, nil
+	return nil, nil, errors.New("unreachable")
 }
 
 func (p *HTTPPeerTarget) PrepareSlot(ctx context.Context, slot, dataShards, parityShards int) error {
