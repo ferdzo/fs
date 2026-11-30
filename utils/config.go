@@ -182,5 +182,3 @@ func parsePathList(raw string) []string {
 	}
 	return out
 }
-
-// fallback: parsed in LoadConfig caller
