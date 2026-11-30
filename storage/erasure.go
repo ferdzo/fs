@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/reedsolomon"
@@ -50,6 +51,7 @@ type ErasureStore struct {
 	strictWrite  bool
 	reqTimeout   time.Duration
 	encoder      reedsolomon.Encoder
+	autoHealSem  chan struct{}
 }
 
 // ChunkHealth summarizes the state of all K+M shards for one chunk.
@@ -218,6 +220,7 @@ func NewErasureStore(cfg ErasureConfig) (*ErasureStore, error) {
 		strictWrite:  cfg.StrictWrite,
 		reqTimeout:   reqTimeout,
 		encoder:      enc,
+		autoHealSem:  make(chan struct{}, 8),
 	}, nil
 }
 
@@ -355,18 +358,23 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 	}
 
 	writeCtx, writeCancel := es.opContext()
-	defer writeCancel()
 
 	type writeResult struct {
 		idx int
 		err error
 	}
 	doneCh := make(chan writeResult, es.totalShards)
+	var remaining atomic.Int32
+	remaining.Store(int32(es.totalShards))
 	for i := 0; i < es.totalShards; i++ {
 		go func(idx int, frame []byte) {
+			err := es.targets[idx].PutShard(writeCtx, chunkID, idx, frame)
+			if remaining.Add(-1) == 0 {
+				writeCancel()
+			}
 			doneCh <- writeResult{
 				idx: idx,
-				err: es.targets[idx].PutShard(writeCtx, chunkID, idx, frame),
+				err: err,
 			}
 		}(i, frames[i])
 	}
@@ -387,6 +395,7 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 		}
 	}()
 
+waitLoop:
 	for completed < es.totalShards {
 		select {
 		case res := <-doneCh:
@@ -401,24 +410,33 @@ func (es *ErasureStore) saveChunk(chunkID string, data []byte) error {
 				firstErr = res.err
 			}
 		case <-tailCh:
-			if firstErr == nil {
-				firstErr = fmt.Errorf("erasure write tail timeout after %v", es.tailGrace())
-			}
-			writeCancel()
-			completed = es.totalShards
+			// Quorum is durably written; return cleanly without cancelling
+			// slower healthy in-flight parity/data writes still finishing under reqTimeout.
+			break waitLoop
 		}
 	}
 
+	if completed == es.totalShards {
+		writeCancel()
+	}
 	if succeeded < required {
+		writeCancel()
 		return fmt.Errorf("erasure write quorum not met for chunk %s (%d/%d shards available, need %d): %w",
 			chunkID, succeeded, es.totalShards, required, firstErr)
 	}
-	if succeeded < es.totalShards {
+	if firstErr != nil {
 		slog.Warn("erasure_degraded_write",
 			"chunk_id", chunkID,
 			"available_shards", succeeded,
 			"total_shards", es.totalShards,
+			"in_flight", es.totalShards-completed,
 			"error", firstErr,
+		)
+	} else if completed < es.totalShards {
+		slog.Debug("erasure_write_tail_background",
+			"chunk_id", chunkID,
+			"acknowledged_shards", succeeded,
+			"in_flight", es.totalShards-completed,
 		)
 	}
 	writtenBytes = int64(len(data))
@@ -467,6 +485,8 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 	launched := 0
 	received := 0
 	parityLaunched := false
+	parityFromHedge := false
+	parityReceived := 0
 	validCount := 0
 
 	launchShard := func(idx int) {
@@ -492,11 +512,12 @@ func (es *ErasureStore) GetBlob(chunkID string) ([]byte, error) {
 		}
 	}()
 
-	launchParity := func() {
+	launchParity := func(fromHedge bool) {
 		if parityLaunched {
 			return
 		}
 		parityLaunched = true
+		parityFromHedge = fromHedge
 		hedgeCh = nil
 		hedgeTimer.Stop()
 		for i := es.dataShards; i < es.totalShards; i++ {
@@ -511,24 +532,29 @@ collectLoop:
 			received++
 			gotResult[res.index] = true
 			results[res.index] = res
+			if res.index >= es.dataShards {
+				parityReceived++
+			}
 			if res.status == shardOK {
 				validCount++
 			} else {
-				launchParity()
+				launchParity(false)
 			}
 			if !parityLaunched && validCount == es.dataShards {
 				continue
 			}
-			if parityLaunched && !es.autoHeal && validCount >= es.dataShards {
-				readCancel()
-				break collectLoop
-			}
-			if parityLaunched && es.autoHeal && validCount >= es.dataShards && tailTimer == nil && received < launched {
-				tailTimer = time.NewTimer(es.tailGrace())
-				tailCh = tailTimer.C
+			if parityLaunched && validCount >= es.dataShards {
+				if !es.autoHeal || (parityFromHedge && parityReceived == es.parityShards) {
+					readCancel()
+					break collectLoop
+				}
+				if tailTimer == nil && received < launched {
+					tailTimer = time.NewTimer(es.tailGrace())
+					tailCh = tailTimer.C
+				}
 			}
 		case <-hedgeCh:
-			launchParity()
+			launchParity(true)
 		case <-tailCh:
 			readCancel()
 			break collectLoop
@@ -541,7 +567,7 @@ collectLoop:
 			success = true
 			return data, nil
 		}
-		launchParity()
+		launchParity(false)
 		for received < launched {
 			res := <-resCh
 			received++
@@ -566,9 +592,7 @@ collectLoop:
 	}
 
 	if es.autoHeal {
-		healCtx, healCancel := es.opContext()
-		es.healDamagedShards(healCtx, chunkID, origSize, shards, results)
-		healCancel()
+		es.autoHealDamagedShards(chunkID, origSize, shards, results)
 	}
 
 	readBytes = int64(len(plaintext))
@@ -732,6 +756,81 @@ func reconstructChunkFromResults(enc reedsolomon.Encoder, k, m int, chunkID stri
 	return plaintext, shards, chosenDims.origSize, nil
 }
 
+// autoHealDamagedShards repairs missing/corrupt shards synchronously (up to
+// tailGrace) on reachable peers while dispatching repairs for unreachable/stalled
+// peers asynchronously off the read path.
+func (es *ErasureStore) autoHealDamagedShards(chunkID string, origSize uint64, shards [][]byte, results []shardReadResult) {
+	type healTask struct {
+		slot  int
+		frame []byte
+	}
+	var syncTasks []healTask
+	var asyncTasks []healTask
+
+	for i := 0; i < es.totalShards; i++ {
+		res := results[i]
+		if res.status == shardOK && res.header.OriginalChunkSize == origSize {
+			continue
+		}
+		task := healTask{
+			slot:  i,
+			frame: encodeShardFrame(es.dataShards, es.parityShards, i, origSize, shards[i]),
+		}
+		if res.status == shardIOError {
+			asyncTasks = append(asyncTasks, task)
+		} else {
+			syncTasks = append(syncTasks, task)
+		}
+	}
+
+	if len(syncTasks) > 0 {
+		healCtx, healCancel := es.opContext()
+		var remaining atomic.Int32
+		remaining.Store(int32(len(syncTasks)))
+		doneCh := make(chan struct{}, len(syncTasks))
+		for _, t := range syncTasks {
+			go func(task healTask) {
+				if err := es.targets[task.slot].PutShard(healCtx, chunkID, task.slot, task.frame); err != nil {
+					slog.Warn("erasure_auto_heal_failed", "chunk_id", chunkID, "slot", task.slot, "target", es.targets[task.slot].ID(), "error", err)
+				}
+				if remaining.Add(-1) == 0 {
+					healCancel()
+				}
+				doneCh <- struct{}{}
+			}(t)
+		}
+
+		tailTimer := time.NewTimer(es.tailGrace())
+		defer tailTimer.Stop()
+	syncLoop:
+		for completed := 0; completed < len(syncTasks); {
+			select {
+			case <-doneCh:
+				completed++
+			case <-tailTimer.C:
+				break syncLoop
+			}
+		}
+	}
+
+	if len(asyncTasks) > 0 {
+		for _, t := range asyncTasks {
+			select {
+			case es.autoHealSem <- struct{}{}:
+				go func(task healTask) {
+					defer func() { <-es.autoHealSem }()
+					bgCtx, bgCancel := es.opContext()
+					defer bgCancel()
+					if err := es.targets[task.slot].PutShard(bgCtx, chunkID, task.slot, task.frame); err != nil {
+						slog.Warn("erasure_auto_heal_failed", "chunk_id", chunkID, "slot", task.slot, "target", es.targets[task.slot].ID(), "error", err)
+					}
+				}(t)
+			default:
+			}
+		}
+	}
+}
+
 func (es *ErasureStore) healDamagedShards(ctx context.Context, chunkID string, origSize uint64, shards [][]byte, results []shardReadResult) ([]int, []int) {
 	var repaired []int
 	var failed []int
@@ -785,13 +884,50 @@ func (es *ErasureStore) DeleteBlob(chunkID string) error {
 }
 
 // StatChunk returns the newest shard modification time and reports whether at
-// least K shards exist on configured targets so reads/ranges preflight accurately
-// even when up to M targets are degraded.
+// least K shards exist on configured targets. Returns early as soon as K shards
+// respond (or quorum becomes unreachable) so reads/ranges never block on stalled
+// peers during preflight.
 func (es *ErasureStore) StatChunk(chunkID string) (time.Time, bool) {
 	if !isValidChunkID(chunkID) {
 		return time.Time{}, false
 	}
-	newest, found, _ := es.statChunkTargets(chunkID)
+	ctx, cancel := es.opContext()
+	defer cancel()
+
+	type statResult struct {
+		mod time.Time
+		ok  bool
+	}
+	resCh := make(chan statResult, es.totalShards)
+	for i, target := range es.targets {
+		go func(idx int, tgt ShardTarget) {
+			mt, ok, err := tgt.StatShard(ctx, chunkID, idx)
+			if err != nil {
+				resCh <- statResult{}
+				return
+			}
+			resCh <- statResult{mod: mt, ok: ok}
+		}(i, target)
+	}
+
+	found := 0
+	var newest time.Time
+	for remaining := es.totalShards; remaining > 0; remaining-- {
+		r := <-resCh
+		if r.ok {
+			found++
+			if r.mod.After(newest) {
+				newest = r.mod
+			}
+			if found >= es.dataShards {
+				cancel()
+				return newest, true
+			}
+		} else if found+(remaining-1) < es.dataShards {
+			cancel()
+			return newest, false
+		}
+	}
 	return newest, found >= es.dataShards
 }
 

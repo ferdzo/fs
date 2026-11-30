@@ -605,7 +605,7 @@ func TestPeerShardSlowPeerMultiChunkLatency(t *testing.T) {
 		DataShards:     4,
 		ParityShards:   2,
 		ChunkSize:      chunkSize,
-		AutoHeal:       false,
+		AutoHeal:       true,
 		RequestTimeout: 300 * time.Millisecond,
 	})
 	if err != nil {
@@ -656,7 +656,111 @@ func TestPeerShardSlowPeerMultiChunkLatency(t *testing.T) {
 	if readElapsed >= 1200*time.Millisecond {
 		t.Fatalf("8-chunk read took %v with 300ms RequestTimeout (expected well under 1.2s)", readElapsed)
 	}
-	t.Logf("8-chunk slow-peer latency: write=%v read=%v (RequestTimeout=300ms)", writeElapsed, readElapsed)
+	t.Logf("8-chunk slow-peer latency: write=%v read=%v (AutoHeal=true, RequestTimeout=300ms)", writeElapsed, readElapsed)
+}
+
+func TestPeerShardSlowHealthyPeersPreserveRedundancy(t *testing.T) {
+	const (
+		secret       = "slow-healthy-redundancy-secret"
+		slowPutDelay = 250 * time.Millisecond
+		chunkSize    = 1024
+	)
+	nodes := make([]*peerTestNode, 6)
+	targets := make([]ShardTarget, 6)
+	for i := range nodes {
+		nodes[i] = startPeerTestNode(t, secret)
+		if i < 4 {
+			pt, err := NewHTTPPeerTarget(nodes[i].baseURL(), PeerClientOptions{
+				ClusterSecret: secret,
+				Timeout:       3 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("NewHTTPPeerTarget(%d): %v", i, err)
+			}
+			targets[i] = pt
+			continue
+		}
+
+		// Parity peers (slots 4 and 5) are healthy but slower than the 75ms tail
+		// grace, yet well within the 1s RequestTimeout.
+		inner, err := NewPeerShardHandler(nodes[i].local, PeerServerOptions{ClusterSecret: secret})
+		if err != nil {
+			t.Fatalf("NewPeerShardHandler(%d): %v", i, err)
+		}
+		nodes[i].Stop()
+		slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/_peer/v1/shards/") {
+				select {
+				case <-time.After(slowPutDelay):
+				case <-r.Context().Done():
+					return
+				}
+			}
+			inner.ServeHTTP(w, r)
+		}))
+		t.Cleanup(slowSrv.Close)
+
+		pt, err := NewHTTPPeerTarget(slowSrv.URL, PeerClientOptions{
+			ClusterSecret: secret,
+			Timeout:       3 * time.Second,
+		})
+		if err != nil {
+			t.Fatalf("NewHTTPPeerTarget(slow parity %d): %v", i, err)
+		}
+		targets[i] = pt
+	}
+
+	es, err := NewErasureStore(ErasureConfig{
+		Targets:        targets,
+		DataShards:     4,
+		ParityShards:   2,
+		ChunkSize:      chunkSize,
+		AutoHeal:       false,
+		StrictWrite:    false,
+		RequestTimeout: 1 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewErasureStore: %v", err)
+	}
+
+	payload := bytes.Repeat([]byte("preserve-redundancy-on-slow-parity-"), 25)
+	start := time.Now()
+	ids, _, _, _, err := es.IngestStreamWithSizes(bytes.NewReader(payload), nil)
+	writeElapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("IngestStreamWithSizes: %v", err)
+	}
+	cid := ids[0]
+
+	// Caller must return promptly after tailGrace (~75ms) without waiting 250ms.
+	if writeElapsed >= slowPutDelay {
+		t.Fatalf("write waited %v >= slow parity delay %v", writeElapsed, slowPutDelay)
+	}
+
+	// Verify in-flight slow parity writes were NOT cancelled and complete cleanly.
+	deadline := time.Now().Add(2 * time.Second)
+	var health ChunkHealth
+	for time.Now().Before(deadline) {
+		health, err = es.InspectChunk(cid)
+		if err == nil && health.Status == "healthy" && len(health.PresentShards) == 6 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if health.Status != "healthy" || len(health.PresentShards) != 6 {
+		t.Fatalf("expected 6/6 healthy shards after slow parity completion, got %+v err=%v", health, err)
+	}
+
+	// Prove full M=2 redundancy works by stopping two fast data peers (slots 0 and 1).
+	nodes[0].Stop()
+	nodes[1].Stop()
+	got, err := es.GetBlob(cid)
+	if err != nil {
+		t.Fatalf("GetBlob after stopping 2 data peers: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("payload mismatch reconstructing from slow parity peers")
+	}
 }
 
 func TestPeerHTTPEmptyClusterSecretRejected(t *testing.T) {
