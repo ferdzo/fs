@@ -103,6 +103,7 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 			Bootstrap:     config.ClusterBootstrap,
 			Peers:         raftPeers,
 			ApplyTimeout:  config.ClusterRaftApplyTimeout,
+			LogLevel:      strings.ToUpper(strings.TrimSpace(config.LogLevel)),
 		})
 		if err != nil {
 			logger.Error("failed_to_initialize_raft_metadata_store", "error", err)
