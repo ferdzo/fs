@@ -66,6 +66,145 @@ func decodeCommand(data []byte) (*command, error) {
 	return &cmd, nil
 }
 
+func decodeCommandPayload(data []byte) (*command, any, error) {
+	cmd, err := decodeCommand(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	var payload any
+	switch cmd.Op {
+	case opCreateBucket:
+		var p createBucketPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opDeleteBucket:
+		var p deleteBucketPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opSetBucketVersioning:
+		var p setBucketVersioningPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opPutObjectVersionConditional:
+		var p putObjectVersionConditionalPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opDeleteObject:
+		var p deleteObjectPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opDeleteObjects:
+		var p deleteObjectsPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opCreateMultipartUpload:
+		var p createMultipartUploadPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opPutMultipartPart:
+		var p putMultipartPartPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opCompleteMultipartUpload:
+		var p completeMultipartUploadPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opAbortMultipartUpload:
+		var p abortMultipartUploadPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opCleanupMultipartUploads:
+		var p cleanupMultipartUploadsPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opEnqueueUnreferencedChunks:
+		var p enqueueUnreferencedChunksPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opRemoveGCQueueEntries:
+		var p removeGCQueueEntriesPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opPutAuthIdentity:
+		var p authIdentityPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opDeleteAuthIdentity:
+		var p authAccessKeyPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opPutAuthPolicy:
+		var p authPolicyPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opDeleteAuthPolicy:
+		var p authAccessKeyPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opCreateAuthUser:
+		var p authUserPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opUpsertAuthUser:
+		var p authUserPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opUpdateAuthUserPolicy:
+		var p updateAuthUserPolicyPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	case opDeleteAuthUser:
+		var p authAccessKeyPayload
+		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
+			return nil, nil, err
+		}
+		payload = p
+	default:
+		return nil, nil, fmt.Errorf("unknown raft command op: %s", cmd.Op)
+	}
+	return cmd, payload, nil
+}
+
 type createBucketPayload struct {
 	BucketName string    `json:"bucket_name"`
 	CreatedAt  time.Time `json:"created_at"`

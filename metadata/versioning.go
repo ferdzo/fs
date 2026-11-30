@@ -126,7 +126,7 @@ func (h *MetadataHandler) GetBucketVersioning(bucket string) (string, error) {
 // SetBucketVersioning enables or suspends versioning for a bucket.
 func (h *MetadataHandler) SetBucketVersioning(bucket, status string) error {
 	if status != versioningEnabled && status != versioningSuspended {
-		return fmt.Errorf("invalid versioning status %q", status)
+		return errInvalidInput(fmt.Sprintf("invalid versioning status %q", status))
 	}
 	return h.update(func(tx *bbolt.Tx) error {
 		manifest, err := bucketManifestFromTx(tx, bucket)
@@ -235,7 +235,7 @@ func removeNullVersionTx(versions, order, metaBucket *bbolt.Bucket, bucket, key 
 // index updates happen in the caller's transaction.
 func putObjectVersionTx(tx *bbolt.Tx, manifest *models.ObjectManifest, ifNoneMatch, versionID string, now time.Time) (string, error) {
 	if manifest == nil {
-		return "", errors.New("object manifest is required")
+		return "", errInvalidInput("object manifest is required")
 	}
 	status, err := bucketVersioningTx(tx, manifest.Bucket)
 	if err != nil {
@@ -287,7 +287,7 @@ func putObjectVersionTx(tx *bbolt.Tx, manifest *models.ObjectManifest, ifNoneMat
 	if status == versioningEnabled {
 		resolvedID = strings.TrimSpace(versionID)
 		if resolvedID == "" || resolvedID == nullVersionID {
-			return "", errors.New("version id is required for versioned bucket")
+			return "", errInvalidInput("version id is required for versioned bucket")
 		}
 	}
 
@@ -393,7 +393,7 @@ func deleteObjectTx(tx *bbolt.Tx, bucket, key, versionID, deleteMarkerID string,
 		if status == versioningEnabled {
 			markerID = strings.TrimSpace(deleteMarkerID)
 			if markerID == "" || markerID == nullVersionID {
-				return DeleteResult{}, errors.New("delete marker id is required for versioned bucket")
+				return DeleteResult{}, errInvalidInput("delete marker id is required for versioned bucket")
 			}
 		}
 		versions, err := tx.CreateBucketIfNotExists(versionIndex)

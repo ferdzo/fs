@@ -102,7 +102,7 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open metadata db: %w", err)
 	}
-	fsm, err := newRaftFSM(handler)
+	fsm, err := newRaftFSM(handler, cfg.DataDir)
 	if err != nil {
 		_ = handler.Close()
 		return nil, fmt.Errorf("init raft fsm: %w", err)
@@ -147,43 +147,48 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 		return nil, fmt.Errorf("create raft tcp transport: %w", err)
 	}
 
+	store := &RaftMetadataStore{
+		nodeID:       cfg.NodeID,
+		applyTimeout: applyTimeout,
+		fsm:          fsm,
+		boltStore:    boltStore,
+		transport:    transport,
+	}
+	initDone := make(chan struct{})
+	fsm.onFault = func(error) {
+		go func() {
+			<-initDone
+			_ = store.Close()
+		}()
+	}
+
 	r, err := raft.NewRaft(raftCfg, fsm, logCache, boltStore, snapStore, transport)
 	if err != nil {
+		close(initDone)
 		_ = transport.Close()
 		_ = boltStore.Close()
 		_ = fsm.close()
 		return nil, fmt.Errorf("start raft node: %w", err)
 	}
+	store.raft = r
+	close(initDone)
 
 	if cfg.Bootstrap {
 		hasState, err := raft.HasExistingState(boltStore, boltStore, snapStore)
 		if err != nil {
-			_ = r.Shutdown().Error()
-			_ = transport.Close()
-			_ = boltStore.Close()
-			_ = fsm.close()
+			_ = store.Close()
 			return nil, fmt.Errorf("check existing raft state: %w", err)
 		}
 		if !hasState {
 			configuration := buildBootstrapConfiguration(cfg, transport.LocalAddr())
 			if err := r.BootstrapCluster(configuration).Error(); err != nil {
-				_ = r.Shutdown().Error()
-				_ = transport.Close()
-				_ = boltStore.Close()
-				_ = fsm.close()
+				_ = store.Close()
 				return nil, fmt.Errorf("bootstrap raft cluster: %w", err)
 			}
 		}
 	}
 
-	return &RaftMetadataStore{
-		nodeID:       cfg.NodeID,
-		applyTimeout: applyTimeout,
-		raft:         r,
-		fsm:          fsm,
-		boltStore:    boltStore,
-		transport:    transport,
-	}, nil
+	return store, nil
 }
 
 func newRaftLogger(cfg Config) hclog.Logger {
@@ -257,8 +262,10 @@ func (s *RaftMetadataStore) Close() error {
 	s.closeOnce.Do(func() {
 		s.closed.Store(true)
 		var errs []error
-		if err := s.raft.Shutdown().Error(); err != nil && !errors.Is(err, raft.ErrRaftShutdown) {
-			errs = append(errs, err)
+		if s.raft != nil {
+			if err := s.raft.Shutdown().Error(); err != nil && !errors.Is(err, raft.ErrRaftShutdown) {
+				errs = append(errs, err)
+			}
 		}
 		if err := s.transport.Close(); err != nil {
 			errs = append(errs, err)
@@ -274,9 +281,28 @@ func (s *RaftMetadataStore) Close() error {
 	return s.closeErr
 }
 
+// FaultErr returns the fatal FSM storage error if this replica was taken out of
+// service, or nil if healthy.
+func (s *RaftMetadataStore) FaultErr() error {
+	return s.fsm.faultErr()
+}
+
+func (s *RaftMetadataStore) checkAvailable() error {
+	if err := s.fsm.faultErr(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return ErrClosed
+	}
+	return nil
+}
+
 func (s *RaftMetadataStore) wrapRaftErr(err error) error {
 	if err == nil {
 		return nil
+	}
+	if faultErr := s.fsm.faultErr(); faultErr != nil {
+		return faultErr
 	}
 	if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost) {
 		id, addr := s.LeaderInfo()
@@ -289,8 +315,8 @@ func (s *RaftMetadataStore) wrapRaftErr(err error) error {
 }
 
 func (s *RaftMetadataStore) apply(op commandOp, payload any) (*applyResponse, error) {
-	if s.closed.Load() {
-		return nil, ErrClosed
+	if err := s.checkAvailable(); err != nil {
+		return nil, err
 	}
 	data, err := encodeCommand(op, payload)
 	if err != nil {
@@ -308,8 +334,8 @@ func (s *RaftMetadataStore) apply(op commandOp, payload any) (*applyResponse, er
 }
 
 func (s *RaftMetadataStore) ensureLinearizableRead() error {
-	if s.closed.Load() {
-		return ErrClosed
+	if err := s.checkAvailable(); err != nil {
+		return err
 	}
 	if err := s.raft.VerifyLeader().Error(); err != nil {
 		return s.wrapRaftErr(err)
@@ -319,7 +345,7 @@ func (s *RaftMetadataStore) ensureLinearizableRead() error {
 			return s.wrapRaftErr(err)
 		}
 	}
-	return nil
+	return s.checkAvailable()
 }
 
 func (s *RaftMetadataStore) read(fn func(h *metadata.MetadataHandler) error) error {
@@ -328,8 +354,8 @@ func (s *RaftMetadataStore) read(fn func(h *metadata.MetadataHandler) error) err
 	}
 	s.fsm.mu.RLock()
 	defer s.fsm.mu.RUnlock()
-	if s.closed.Load() {
-		return ErrClosed
+	if err := s.checkAvailable(); err != nil {
+		return err
 	}
 	return fn(s.fsm.handler)
 }
@@ -425,13 +451,13 @@ func (s *RaftMetadataStore) Peers() ([]PeerConfig, error) {
 // LocalChunkRefCount inspects this node's local metadata state without
 // requiring Raft leadership. Intended for background local-sweep GC checks.
 func (s *RaftMetadataStore) LocalChunkRefCount(chunkID string) (uint64, error) {
-	if s.closed.Load() {
-		return 0, ErrClosed
+	if err := s.checkAvailable(); err != nil {
+		return 0, err
 	}
 	s.fsm.mu.RLock()
 	defer s.fsm.mu.RUnlock()
-	if s.closed.Load() {
-		return 0, ErrClosed
+	if err := s.checkAvailable(); err != nil {
+		return 0, err
 	}
 	return s.fsm.handler.ChunkRefCount(chunkID)
 }

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fs/models"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"go.etcd.io/bbolt"
 )
 
 func TestRunAtRaftIndexTracksMutationErrorAndNoOp(t *testing.T) {
@@ -164,4 +167,122 @@ func TestBeginSnapshotMVCCAndReplaceFromSnapshot(t *testing.T) {
 	if err != nil || refs != 1 {
 		t.Fatalf("restored chunk-before refcount = (%d, %v), want (1, nil)", refs, err)
 	}
+}
+
+func captureSnapshotBytes(t *testing.T, h *MetadataHandler) []byte {
+	t.Helper()
+	snap, err := h.BeginSnapshot()
+	if err != nil {
+		t.Fatalf("BeginSnapshot: %v", err)
+	}
+	var buf bytes.Buffer
+	if _, err := snap.WriteTo(&buf); err != nil {
+		_ = snap.Release()
+		t.Fatalf("snap.WriteTo: %v", err)
+	}
+	if err := snap.Release(); err != nil {
+		t.Fatalf("snap.Release: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestReplaceFromSnapshotFailureSafety(t *testing.T) {
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+
+	dir := t.TempDir()
+	src, err := NewMetadataHandler(filepath.Join(dir, "src.db"))
+	if err != nil {
+		t.Fatalf("NewMetadataHandler(src): %v", err)
+	}
+	defer func() { _ = src.Close() }()
+	if err := src.CreateBucket("from-snap", now); err != nil {
+		t.Fatalf("src.CreateBucket: %v", err)
+	}
+	snapBytes := captureSnapshotBytes(t, src)
+
+	// 1. Rename failure must reopen the original handle so dst stays usable.
+	t.Run("rename failure preserves live handle", func(t *testing.T) {
+		dst, err := NewMetadataHandler(filepath.Join(t.TempDir(), "dst.db"))
+		if err != nil {
+			t.Fatalf("NewMetadataHandler(dst): %v", err)
+		}
+		defer func() { _ = dst.Close() }()
+		if err := dst.CreateBucket("keep-me", now); err != nil {
+			t.Fatalf("dst.CreateBucket: %v", err)
+		}
+
+		origRename := renameFile
+		renameFile = func(_, _ string) error { return errors.New("injected rename failure") }
+		t.Cleanup(func() { renameFile = origRename })
+
+		if err := dst.ReplaceFromSnapshot(bytes.NewReader(snapBytes)); err == nil {
+			t.Fatal("ReplaceFromSnapshot succeeded despite rename failure")
+		}
+		if !dst.IsAvailable() {
+			t.Fatal("dst should have reopened original DB after rename failure")
+		}
+		if _, err := dst.GetBucketManifest("keep-me"); err != nil {
+			t.Fatalf("original bucket unreadable after failed rename: %v", err)
+		}
+	})
+
+	// 2. Directory sync failure must propagate and leave handler in a clean unavailable state (no panic).
+	t.Run("syncDir failure propagates and avoids nil panic", func(t *testing.T) {
+		dst, err := NewMetadataHandler(filepath.Join(t.TempDir(), "dst.db"))
+		if err != nil {
+			t.Fatalf("NewMetadataHandler(dst): %v", err)
+		}
+
+		origSyncDir := syncDirFn
+		syncErr := errors.New("injected dir sync failure")
+		syncDirFn = func(string) error { return syncErr }
+		t.Cleanup(func() { syncDirFn = origSyncDir })
+
+		err = dst.ReplaceFromSnapshot(bytes.NewReader(snapBytes))
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("ReplaceFromSnapshot err = %v, want %v", err, syncErr)
+		}
+		if dst.IsAvailable() {
+			t.Fatal("dst should be unavailable after syncDir failure")
+		}
+		if _, err := dst.ListBuckets(); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("ListBuckets on failed handler = %v, want ErrDatabaseUnavailable", err)
+		}
+		if err := dst.CreateBucket("after-fail", now); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("CreateBucket on failed handler = %v, want ErrDatabaseUnavailable", err)
+		}
+		if _, err := dst.BeginSnapshot(); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("BeginSnapshot on failed handler = %v, want ErrDatabaseUnavailable", err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatalf("Close on failed handler = %v, want nil", err)
+		}
+	})
+
+	// 3. Reopen failure must leave handler in a clean unavailable state (no panic).
+	t.Run("reopen failure transitions cleanly to unavailable state", func(t *testing.T) {
+		dst, err := NewMetadataHandler(filepath.Join(t.TempDir(), "dst.db"))
+		if err != nil {
+			t.Fatalf("NewMetadataHandler(dst): %v", err)
+		}
+
+		origOpen := openBoltDB
+		openErr := errors.New("injected open failure")
+		openBoltDB = func(string, os.FileMode, *bbolt.Options) (*bbolt.DB, error) { return nil, openErr }
+		t.Cleanup(func() { openBoltDB = origOpen })
+
+		err = dst.ReplaceFromSnapshot(bytes.NewReader(snapBytes))
+		if !errors.Is(err, openErr) {
+			t.Fatalf("ReplaceFromSnapshot err = %v, want %v", err, openErr)
+		}
+		if dst.IsAvailable() {
+			t.Fatal("dst should be unavailable after reopen failure")
+		}
+		if _, err := dst.ListBuckets(); !errors.Is(err, ErrDatabaseUnavailable) {
+			t.Fatalf("ListBuckets on failed handler = %v, want ErrDatabaseUnavailable", err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatalf("Close on failed handler = %v, want nil", err)
+		}
+	})
 }

@@ -12,6 +12,10 @@ var ErrNotLeader = errors.New("raft node is not leader")
 // ErrClosed is returned when operations are attempted on a closed store.
 var ErrClosed = errors.New("raft metadata store is closed")
 
+// ErrFSMFaulted is returned when the local Raft state machine encountered a
+// non-deterministic storage failure and the replica was taken out of service.
+var ErrFSMFaulted = errors.New("raft state machine faulted")
+
 // NotLeaderError reports that the local node is not currently the Raft leader
 // and includes the best-known leader ID and address when available.
 type NotLeaderError struct {

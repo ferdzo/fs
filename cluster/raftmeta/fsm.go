@@ -1,12 +1,14 @@
 package raftmeta
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
 	"fs/metadata"
 	"fs/models"
 	"io"
+	"os"
 	"sync"
+	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 )
@@ -24,222 +26,225 @@ type applyResponse struct {
 type raftFSM struct {
 	mu          sync.RWMutex
 	handler     *metadata.MetadataHandler
-	lastApplied uint64
+	snapDir     string
+	lastApplied atomic.Uint64
+	fault       atomic.Pointer[error]
+	onFault     func(error)
 }
 
-func newRaftFSM(handler *metadata.MetadataHandler) (*raftFSM, error) {
+func newRaftFSM(handler *metadata.MetadataHandler, snapDir string) (*raftFSM, error) {
 	idx, err := handler.AppliedRaftIndex()
 	if err != nil {
 		return nil, err
 	}
-	return &raftFSM{
-		handler:     handler,
-		lastApplied: idx,
-	}, nil
+	f := &raftFSM{
+		handler: handler,
+		snapDir: snapDir,
+	}
+	f.lastApplied.Store(idx)
+	return f, nil
+}
+
+func (f *raftFSM) faultErr() error {
+	if p := f.fault.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func (f *raftFSM) recordFault(err error) error {
+	wrapped := fmt.Errorf("%w: %w", ErrFSMFaulted, err)
+	if f.fault.CompareAndSwap(nil, &wrapped) {
+		if f.onFault != nil {
+			f.onFault(wrapped)
+		}
+	}
+	return f.faultErr()
 }
 
 func (f *raftFSM) Apply(logEntry *raft.Log) any {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 
+	if err := f.faultErr(); err != nil {
+		return &applyResponse{err: err}
+	}
+
 	// Raft replays committed logs starting after the last snapshot upon restart.
 	// Skip entries already committed atomically into metadata.db to preserve
 	// idempotent refcounts and sequences.
-	if logEntry.Index <= f.lastApplied {
+	if logEntry.Index <= f.lastApplied.Load() {
 		return &applyResponse{}
 	}
 
-	cmd, err := decodeCommand(logEntry.Data)
+	cmd, payload, err := decodeCommandPayload(logEntry.Data)
 	if err != nil {
-		_ = f.handler.RecordRaftIndex(logEntry.Index)
-		f.lastApplied = logEntry.Index
+		if recErr := f.handler.RecordRaftIndex(logEntry.Index); recErr != nil {
+			return &applyResponse{err: f.recordFault(fmt.Errorf("record raft index %d after decode error: %w", logEntry.Index, recErr))}
+		}
+		f.lastApplied.Store(logEntry.Index)
 		return &applyResponse{err: err}
 	}
 
 	resp := &applyResponse{}
-	resp.err = f.handler.RunAtRaftIndex(logEntry.Index, func() error {
-		return f.applyCommand(cmd, resp)
+	applyErr := f.handler.RunAtRaftIndex(logEntry.Index, func() error {
+		return f.applyCommand(cmd.Op, payload, resp)
 	})
-	f.lastApplied = logEntry.Index
+	if applyErr != nil && !metadata.IsDeterministicError(applyErr) {
+		// Local storage failure: do not advance lastApplied and take the
+		// replica out of service so it can never serve or be promoted with
+		// incomplete state.
+		resp.err = f.recordFault(fmt.Errorf("apply raft index %d (%s): %w", logEntry.Index, cmd.Op, applyErr))
+		return resp
+	}
+	resp.err = applyErr
+	f.lastApplied.Store(logEntry.Index)
 	return resp
 }
 
-func (f *raftFSM) applyCommand(cmd *command, resp *applyResponse) error {
-	switch cmd.Op {
+func (f *raftFSM) applyCommand(op commandOp, payload any, resp *applyResponse) error {
+	switch op {
 	case opCreateBucket:
-		var p createBucketPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(createBucketPayload)
 		return f.handler.CreateBucket(p.BucketName, p.CreatedAt.UTC())
 
 	case opDeleteBucket:
-		var p deleteBucketPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(deleteBucketPayload)
 		return f.handler.DeleteBucket(p.BucketName)
 
 	case opSetBucketVersioning:
-		var p setBucketVersioningPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(setBucketVersioningPayload)
 		return f.handler.SetBucketVersioning(p.Bucket, p.Status)
 
 	case opPutObjectVersionConditional:
-		var p putObjectVersionConditionalPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(putObjectVersionConditionalPayload)
 		verID, err := f.handler.PutObjectVersionConditional(p.Manifest, p.IfNoneMatch, p.VersionID, p.Now.UTC())
 		resp.versionID = verID
 		return err
 
 	case opDeleteObject:
-		var p deleteObjectPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(deleteObjectPayload)
 		res, err := f.handler.DeleteObject(p.Bucket, p.Key, p.VersionID, p.DeleteMarkerID, p.Now.UTC())
 		resp.deleteResult = res
 		return err
 
 	case opDeleteObjects:
-		var p deleteObjectsPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(deleteObjectsPayload)
 		res, err := f.handler.DeleteObjects(p.Bucket, p.Specs, p.Now.UTC())
 		resp.batchDeleteResults = res
 		return err
 
 	case opCreateMultipartUpload:
-		var p createMultipartUploadPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(createMultipartUploadPayload)
 		up, err := f.handler.CreateMultipartUpload(p.Bucket, p.Key, p.UploadID, p.ContentType, p.CreatedAt.UTC())
 		resp.upload = up
 		return err
 
 	case opPutMultipartPart:
-		var p putMultipartPartPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(putMultipartPartPayload)
 		return f.handler.PutMultipartPart(p.UploadID, p.Part, p.Now.UTC())
 
 	case opCompleteMultipartUpload:
-		var p completeMultipartUploadPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(completeMultipartUploadPayload)
 		return f.handler.CompleteMultipartUpload(p.UploadID, p.Final, p.VersionID, p.Now.UTC())
 
 	case opAbortMultipartUpload:
-		var p abortMultipartUploadPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(abortMultipartUploadPayload)
 		return f.handler.AbortMultipartUpload(p.UploadID, p.Now.UTC())
 
 	case opCleanupMultipartUploads:
-		var p cleanupMultipartUploadsPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(cleanupMultipartUploadsPayload)
 		cleaned, err := f.handler.CleanupMultipartUploads(p.Retention, p.Now.UTC())
 		resp.cleaned = cleaned
 		return err
 
 	case opEnqueueUnreferencedChunks:
-		var p enqueueUnreferencedChunksPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(enqueueUnreferencedChunksPayload)
 		return f.handler.EnqueueUnreferencedChunks(p.ChunkIDs, p.Now.UTC())
 
 	case opRemoveGCQueueEntries:
-		var p removeGCQueueEntriesPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(removeGCQueueEntriesPayload)
 		return f.handler.RemoveGCQueueEntries(p.ChunkIDs)
 
 	case opPutAuthIdentity:
-		var p authIdentityPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authIdentityPayload)
 		return f.handler.PutAuthIdentity(p.Identity)
 
 	case opDeleteAuthIdentity:
-		var p authAccessKeyPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authAccessKeyPayload)
 		return f.handler.DeleteAuthIdentity(p.AccessKeyID)
 
 	case opPutAuthPolicy:
-		var p authPolicyPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authPolicyPayload)
 		return f.handler.PutAuthPolicy(p.Policy)
 
 	case opDeleteAuthPolicy:
-		var p authAccessKeyPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authAccessKeyPayload)
 		return f.handler.DeleteAuthPolicy(p.AccessKeyID)
 
 	case opCreateAuthUser:
-		var p authUserPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authUserPayload)
 		return f.handler.CreateAuthUser(p.Identity, p.Policy)
 
 	case opUpsertAuthUser:
-		var p authUserPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authUserPayload)
 		return f.handler.UpsertAuthUser(p.Identity, p.Policy)
 
 	case opUpdateAuthUserPolicy:
-		var p updateAuthUserPolicyPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(updateAuthUserPolicyPayload)
 		id, err := f.handler.UpdateAuthUserPolicy(p.AccessKeyID, p.Policy, p.UpdatedAt)
 		resp.identity = id
 		return err
 
 	case opDeleteAuthUser:
-		var p authAccessKeyPayload
-		if err := json.Unmarshal(cmd.Payload, &p); err != nil {
-			return err
-		}
+		p := payload.(authAccessKeyPayload)
 		return f.handler.DeleteAuthUser(p.AccessKeyID)
 
 	default:
-		return fmt.Errorf("unknown raft command op: %s", cmd.Op)
+		return fmt.Errorf("unknown raft command op: %s", op)
 	}
 }
 
 func (f *raftFSM) Snapshot() (raft.FSMSnapshot, error) {
 	f.mu.RLock()
-	snap, err := f.handler.BeginSnapshot()
-	if err != nil {
-		f.mu.RUnlock()
+	defer f.mu.RUnlock()
+
+	if err := f.faultErr(); err != nil {
 		return nil, err
 	}
-	return &bboltFSMSnapshot{
-		snap:   snap,
-		unlock: f.mu.RUnlock,
+
+	snap, err := f.handler.BeginSnapshot()
+	if err != nil {
+		return nil, err
+	}
+
+	// Spool the consistent MVCC snapshot to a temporary file and release the
+	// bbolt read transaction immediately. Holding a bbolt read tx across a slow
+	// Raft SnapshotSink.Write stalls growth-triggering writes (mmaplock.Lock)
+	// and subsequent reads behind them.
+	tmpFile, err := os.CreateTemp(f.snapDir, ".raft-snap-*.tmp")
+	if err != nil {
+		_ = snap.Release()
+		return nil, err
+	}
+	tmpPath := tmpFile.Name()
+
+	_, writeErr := snap.WriteTo(tmpFile)
+	releaseErr := snap.Release()
+	if writeErr != nil || releaseErr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, errors.Join(writeErr, releaseErr)
+	}
+	if _, err := tmpFile.Seek(0, io.SeekStart); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return nil, err
+	}
+
+	return &fileFSMSnapshot{
+		file: tmpFile,
+		path: tmpPath,
 	}, nil
 }
 
@@ -249,14 +254,21 @@ func (f *raftFSM) Restore(rc io.ReadCloser) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if err := f.faultErr(); err != nil {
+		return err
+	}
+
 	if err := f.handler.ReplaceFromSnapshot(rc); err != nil {
+		if !f.handler.IsAvailable() {
+			return f.recordFault(fmt.Errorf("restore metadata snapshot: %w", err))
+		}
 		return err
 	}
 	idx, err := f.handler.AppliedRaftIndex()
 	if err != nil {
-		return err
+		return f.recordFault(fmt.Errorf("read restored applied index: %w", err))
 	}
-	f.lastApplied = idx
+	f.lastApplied.Store(idx)
 	return nil
 }
 
@@ -266,23 +278,27 @@ func (f *raftFSM) close() error {
 	return f.handler.Close()
 }
 
-type bboltFSMSnapshot struct {
-	snap   *metadata.Snapshot
-	unlock func()
-	once   sync.Once
+type fileFSMSnapshot struct {
+	file *os.File
+	path string
+	once sync.Once
 }
 
-func (s *bboltFSMSnapshot) Persist(sink raft.SnapshotSink) error {
-	if _, err := s.snap.WriteTo(sink); err != nil {
+func (s *fileFSMSnapshot) Persist(sink raft.SnapshotSink) error {
+	if _, err := io.Copy(sink, s.file); err != nil {
 		_ = sink.Cancel()
 		return err
 	}
 	return sink.Close()
 }
 
-func (s *bboltFSMSnapshot) Release() {
+func (s *fileFSMSnapshot) Release() {
 	s.once.Do(func() {
-		_ = s.snap.Release()
-		s.unlock()
+		if s.file != nil {
+			_ = s.file.Close()
+		}
+		if s.path != "" {
+			_ = os.Remove(s.path)
+		}
 	})
 }

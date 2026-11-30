@@ -18,6 +18,7 @@ import (
 type MetadataHandler struct {
 	db               *bbolt.DB
 	dbPath           string
+	dbErr            error
 	pendingRaftIndex uint64
 	pendingRaftUsed  bool
 }
@@ -47,7 +48,39 @@ var (
 	ErrAuthIdentityNotFound      = errors.New("auth identity not found")
 	ErrAuthIdentityAlreadyExists = errors.New("auth identity already exists")
 	ErrAuthPolicyNotFound        = errors.New("auth policy not found")
+	ErrInvalidInput              = errors.New("invalid metadata input")
+	ErrDatabaseUnavailable       = errors.New("metadata database is unavailable")
 )
+
+type invalidInputError struct {
+	msg string
+}
+
+func (e invalidInputError) Error() string { return e.msg }
+func (e invalidInputError) Unwrap() error { return ErrInvalidInput }
+
+func errInvalidInput(msg string) error {
+	return invalidInputError{msg: msg}
+}
+
+// IsDeterministicError reports whether err is a deterministic validation or
+// domain rejection that occurs identically on every Raft replica given the
+// same log entry and prior state, as opposed to a local storage/I/O error.
+func IsDeterministicError(err error) bool {
+	return errors.Is(err, ErrInvalidInput) ||
+		errors.Is(err, ErrInvalidBucketName) ||
+		errors.Is(err, ErrBucketAlreadyExists) ||
+		errors.Is(err, ErrBucketNotFound) ||
+		errors.Is(err, ErrBucketNotEmpty) ||
+		errors.Is(err, ErrObjectNotFound) ||
+		errors.Is(err, ErrVersionNotFound) ||
+		errors.Is(err, ErrPreconditionFailed) ||
+		errors.Is(err, ErrMultipartNotFound) ||
+		errors.Is(err, ErrMultipartNotPending) ||
+		errors.Is(err, ErrAuthIdentityNotFound) ||
+		errors.Is(err, ErrAuthIdentityAlreadyExists) ||
+		errors.Is(err, ErrAuthPolicyNotFound)
+}
 
 // errIterationStopped is an unexported sentinel used by iteration callbacks to
 // end a scan early without it being reported as a failure. Callers must obtain
@@ -204,13 +237,38 @@ func isValidBucketName(bucketName string) bool {
 	return true
 }
 
+func (h *MetadataHandler) requireDB() (*bbolt.DB, error) {
+	if h.db != nil {
+		return h.db, nil
+	}
+	if h.dbErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrDatabaseUnavailable, h.dbErr)
+	}
+	return nil, ErrDatabaseUnavailable
+}
+
+// IsAvailable reports whether the handler currently holds an open bbolt handle.
+func (h *MetadataHandler) IsAvailable() bool {
+	return h.db != nil
+}
+
 func (h *MetadataHandler) Close() error {
-	return h.db.Close()
+	if h.db == nil {
+		return nil
+	}
+	err := h.db.Close()
+	h.db = nil
+	return err
 }
 
 func (h *MetadataHandler) view(fn func(tx *bbolt.Tx) error) error {
 	start := time.Now()
-	err := h.db.View(fn)
+	db, err := h.requireDB()
+	if err != nil {
+		metrics.Default.ObserveMetadataTx("view", time.Since(start), false)
+		return err
+	}
+	err = db.View(fn)
 	// A caller-requested early stop is a normal outcome for paginated scans,
 	// not a failed transaction.
 	metrics.Default.ObserveMetadataTx("view", time.Since(start), err == nil || errors.Is(err, errIterationStopped))
@@ -219,9 +277,13 @@ func (h *MetadataHandler) view(fn func(tx *bbolt.Tx) error) error {
 
 func (h *MetadataHandler) update(fn func(tx *bbolt.Tx) error) error {
 	start := time.Now()
-	var err error
+	db, err := h.requireDB()
+	if err != nil {
+		metrics.Default.ObserveMetadataTx("update", time.Since(start), false)
+		return err
+	}
 	if idx := h.pendingRaftIndex; idx > 0 {
-		err = h.db.Update(func(tx *bbolt.Tx) error {
+		err = db.Update(func(tx *bbolt.Tx) error {
 			if err := fn(tx); err != nil {
 				return err
 			}
@@ -231,7 +293,7 @@ func (h *MetadataHandler) update(fn func(tx *bbolt.Tx) error) error {
 			h.pendingRaftUsed = true
 		}
 	} else {
-		err = h.db.Batch(fn)
+		err = db.Batch(fn)
 	}
 	metrics.Default.ObserveMetadataTx("update", time.Since(start), err == nil)
 	return err
@@ -239,17 +301,22 @@ func (h *MetadataHandler) update(fn func(tx *bbolt.Tx) error) error {
 
 func (h *MetadataHandler) updateDirect(fn func(tx *bbolt.Tx) error) error {
 	start := time.Now()
-	err := h.db.Update(fn)
+	db, err := h.requireDB()
+	if err != nil {
+		metrics.Default.ObserveMetadataTx("update", time.Since(start), false)
+		return err
+	}
+	err = db.Update(fn)
 	metrics.Default.ObserveMetadataTx("update", time.Since(start), err == nil)
 	return err
 }
 
 func (h *MetadataHandler) PutAuthIdentity(identity *models.AuthIdentity) error {
 	if identity == nil {
-		return errors.New("auth identity is required")
+		return errInvalidInput("auth identity is required")
 	}
 	if strings.TrimSpace(identity.AccessKeyID) == "" {
-		return errors.New("access key id is required")
+		return errInvalidInput("access key id is required")
 	}
 	return h.update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(authIdentitiesIndex)
@@ -267,7 +334,7 @@ func (h *MetadataHandler) PutAuthIdentity(identity *models.AuthIdentity) error {
 func (h *MetadataHandler) DeleteAuthIdentity(accessKeyID string) error {
 	accessKeyID = strings.TrimSpace(accessKeyID)
 	if accessKeyID == "" {
-		return errors.New("access key id is required")
+		return errInvalidInput("access key id is required")
 	}
 	return h.update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(authIdentitiesIndex)
@@ -312,11 +379,11 @@ func (h *MetadataHandler) GetAuthIdentity(accessKeyID string) (*models.AuthIdent
 
 func (h *MetadataHandler) PutAuthPolicy(policy *models.AuthPolicy) error {
 	if policy == nil {
-		return errors.New("auth policy is required")
+		return errInvalidInput("auth policy is required")
 	}
 	principal := strings.TrimSpace(policy.Principal)
 	if principal == "" {
-		return errors.New("auth policy principal is required")
+		return errInvalidInput("auth policy principal is required")
 	}
 	policy.Principal = principal
 	return h.update(func(tx *bbolt.Tx) error {
@@ -335,7 +402,7 @@ func (h *MetadataHandler) PutAuthPolicy(policy *models.AuthPolicy) error {
 func (h *MetadataHandler) DeleteAuthPolicy(accessKeyID string) error {
 	accessKeyID = strings.TrimSpace(accessKeyID)
 	if accessKeyID == "" {
-		return errors.New("access key id is required")
+		return errInvalidInput("access key id is required")
 	}
 	return h.update(func(tx *bbolt.Tx) error {
 		bucket := tx.Bucket(authPoliciesIndex)
@@ -354,10 +421,10 @@ func (h *MetadataHandler) DeleteAuthPolicy(accessKeyID string) error {
 // identity already exists.
 func (h *MetadataHandler) CreateAuthUser(identity *models.AuthIdentity, policy *models.AuthPolicy) error {
 	if identity == nil || strings.TrimSpace(identity.AccessKeyID) == "" {
-		return errors.New("auth identity with access key id is required")
+		return errInvalidInput("auth identity with access key id is required")
 	}
 	if policy == nil {
-		return errors.New("auth policy is required")
+		return errInvalidInput("auth policy is required")
 	}
 	key := strings.TrimSpace(identity.AccessKeyID)
 	policy.Principal = key
@@ -389,10 +456,10 @@ func (h *MetadataHandler) CreateAuthUser(identity *models.AuthIdentity, policy *
 // preserving the original CreatedAt timestamp if the identity already exists.
 func (h *MetadataHandler) UpsertAuthUser(identity *models.AuthIdentity, policy *models.AuthPolicy) error {
 	if identity == nil || strings.TrimSpace(identity.AccessKeyID) == "" {
-		return errors.New("auth identity with access key id is required")
+		return errInvalidInput("auth identity with access key id is required")
 	}
 	if policy == nil {
-		return errors.New("auth policy is required")
+		return errInvalidInput("auth policy is required")
 	}
 	key := strings.TrimSpace(identity.AccessKeyID)
 	policy.Principal = key
@@ -429,10 +496,10 @@ func (h *MetadataHandler) UpsertAuthUser(identity *models.AuthIdentity, policy *
 func (h *MetadataHandler) UpdateAuthUserPolicy(accessKeyID string, policy *models.AuthPolicy, updatedAt int64) (*models.AuthIdentity, error) {
 	accessKeyID = strings.TrimSpace(accessKeyID)
 	if accessKeyID == "" {
-		return nil, errors.New("access key id is required")
+		return nil, errInvalidInput("access key id is required")
 	}
 	if policy == nil {
-		return nil, errors.New("auth policy is required")
+		return nil, errInvalidInput("auth policy is required")
 	}
 	policy.Principal = accessKeyID
 	var updated *models.AuthIdentity
@@ -478,7 +545,7 @@ func (h *MetadataHandler) UpdateAuthUserPolicy(accessKeyID string, policy *model
 func (h *MetadataHandler) DeleteAuthUser(accessKeyID string) error {
 	accessKeyID = strings.TrimSpace(accessKeyID)
 	if accessKeyID == "" {
-		return errors.New("access key id is required")
+		return errInvalidInput("access key id is required")
 	}
 	return h.update(func(tx *bbolt.Tx) error {
 		identities := tx.Bucket(authIdentitiesIndex)
@@ -987,7 +1054,7 @@ func (h *MetadataHandler) DeleteManifests(bucket string, keys []string, now time
 func (h *MetadataHandler) CreateMultipartUpload(bucket, key, uploadID, contentType string, createdAt time.Time) (*models.MultipartUpload, error) {
 	uploadID = strings.TrimSpace(uploadID)
 	if uploadID == "" {
-		return nil, errors.New("upload id is required")
+		return nil, errInvalidInput("upload id is required")
 	}
 
 	upload := &models.MultipartUpload{
@@ -1017,7 +1084,7 @@ func (h *MetadataHandler) CreateMultipartUpload(bucket, key, uploadID, contentTy
 			return errors.New("multipart upload key index not found")
 		}
 		if multipartUploadBucket.Get([]byte(uploadID)) != nil {
-			return errors.New("multipart upload already exists")
+			return errInvalidInput("multipart upload already exists")
 		}
 		payload, err := json.Marshal(upload)
 		if err != nil {
@@ -1162,7 +1229,7 @@ func (h *MetadataHandler) GetMultipartUpload(uploadID string) (*models.Multipart
 }
 func (h *MetadataHandler) PutMultipartPart(uploadID string, part models.UploadedPart, now time.Time) error {
 	if part.PartNumber < 1 || part.PartNumber > 10000 {
-		return fmt.Errorf("invalid part number: %d", part.PartNumber)
+		return errInvalidInput(fmt.Sprintf("invalid part number: %d", part.PartNumber))
 	}
 
 	err := h.update(func(tx *bbolt.Tx) error {
@@ -1401,7 +1468,7 @@ func (h *MetadataHandler) ListMultipartParts(uploadID string) ([]models.Uploaded
 }
 func (h *MetadataHandler) CompleteMultipartUpload(uploadID string, final *models.ObjectManifest, versionID string, now time.Time) error {
 	if final == nil {
-		return errors.New("final object manifest is required")
+		return errInvalidInput("final object manifest is required")
 	}
 
 	err := h.update(func(tx *bbolt.Tx) error {

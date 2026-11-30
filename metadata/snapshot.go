@@ -16,6 +16,11 @@ import (
 var (
 	raftStateIndex      = []byte("__RAFT_STATE__")
 	raftAppliedIndexKey = []byte("applied_index")
+
+	// Test hooks for fault injection in ReplaceFromSnapshot.
+	renameFile = os.Rename
+	syncDirFn  = syncDir
+	openBoltDB = bbolt.Open
 )
 
 func writeAppliedRaftIndexTx(tx *bbolt.Tx, index uint64) error {
@@ -60,9 +65,11 @@ func (h *MetadataHandler) RecordRaftIndex(index uint64) error {
 
 // RunAtRaftIndex executes fn such that any metadata write transaction commits
 // the mutation and records index in a single atomic bbolt transaction. If fn
-// performs no write transaction (e.g. a no-op or a rejected domain error),
+// performs no write transaction (e.g. a no-op or a deterministic rejection),
 // RecordRaftIndex advances the recorded index so crash recovery will not
-// replay the committed log entry again. Callers must serialize RunAtRaftIndex.
+// replay the committed log entry again. If fn fails with a non-deterministic
+// storage error, applied_index is NOT advanced and the error is returned as-is.
+// Callers must serialize RunAtRaftIndex.
 func (h *MetadataHandler) RunAtRaftIndex(index uint64, fn func() error) error {
 	if index == 0 {
 		return fn()
@@ -74,15 +81,24 @@ func (h *MetadataHandler) RunAtRaftIndex(index uint64, fn func() error) error {
 	h.pendingRaftIndex = 0
 	h.pendingRaftUsed = false
 
+	if fnErr != nil {
+		if !IsDeterministicError(fnErr) {
+			return fnErr
+		}
+		if !used {
+			if recErr := h.RecordRaftIndex(index); recErr != nil {
+				return fmt.Errorf("record raft index %d after rejected command: %w", index, recErr)
+			}
+		}
+		return fnErr
+	}
+
 	if !used {
 		if recErr := h.RecordRaftIndex(index); recErr != nil {
-			if fnErr != nil {
-				return fnErr
-			}
 			return recErr
 		}
 	}
-	return fnErr
+	return nil
 }
 
 // Snapshot holds a consistent point-in-time read transaction on the metadata
@@ -100,7 +116,11 @@ type Snapshot struct {
 // while it is open (because bbolt acquires mmaplock.Lock if a write remaps
 // the file, which would deadlock if that same goroutine holds the read tx).
 func (h *MetadataHandler) BeginSnapshot() (*Snapshot, error) {
-	tx, err := h.db.Begin(false)
+	db, err := h.requireDB()
+	if err != nil {
+		return nil, err
+	}
+	tx, err := db.Begin(false)
 	if err != nil {
 		return nil, err
 	}
@@ -158,24 +178,47 @@ func (h *MetadataHandler) ReplaceFromSnapshot(r io.Reader) error {
 
 	if h.db != nil {
 		if err := h.db.Close(); err != nil {
+			h.db = nil
+			h.dbErr = err
 			return err
 		}
 		h.db = nil
 	}
 
-	if err := os.Rename(tmpPath, h.dbPath); err != nil {
-		return err
+	if err := renameFile(tmpPath, h.dbPath); err != nil {
+		// Rename failed before replacing the live DB file; attempt to reopen
+		// the original handle so callers retain a usable database.
+		if origDB, reopenErr := openBoltDB(h.dbPath, 0600, &bbolt.Options{Timeout: 2 * time.Second}); reopenErr == nil {
+			origDB.MaxBatchDelay = 2 * time.Millisecond
+			h.db = origDB
+			h.dbErr = nil
+			return err
+		} else {
+			h.dbErr = errors.Join(err, fmt.Errorf("reopen original metadata db: %w", reopenErr))
+			return h.dbErr
+		}
 	}
 	cleanupTmp = false
-	syncDir(dir)
+	if err := syncDirFn(dir); err != nil {
+		h.dbErr = fmt.Errorf("sync metadata snapshot dir: %w", err)
+		return h.dbErr
+	}
 
-	db, err := bbolt.Open(h.dbPath, 0600, &bbolt.Options{Timeout: 2 * time.Second})
+	db, err := openBoltDB(h.dbPath, 0600, &bbolt.Options{Timeout: 2 * time.Second})
 	if err != nil {
+		h.dbErr = err
 		return err
 	}
 	db.MaxBatchDelay = 2 * time.Millisecond
 	h.db = db
-	return h.initMetadataDB()
+	h.dbErr = nil
+	if err := h.initMetadataDB(); err != nil {
+		_ = db.Close()
+		h.db = nil
+		h.dbErr = err
+		return err
+	}
+	return nil
 }
 
 func validateSnapshotDB(path string) error {
@@ -196,11 +239,12 @@ func validateSnapshotDB(path string) error {
 	})
 }
 
-func syncDir(dir string) {
+func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
-		return
+		return err
 	}
-	_ = d.Sync()
-	_ = d.Close()
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	return errors.Join(syncErr, closeErr)
 }

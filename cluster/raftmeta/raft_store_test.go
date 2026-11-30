@@ -1,6 +1,7 @@
 package raftmeta
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"fs/metadata"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -120,6 +122,13 @@ func TestRaftThreeNodeFullMetadataAndAuthLifecycle(t *testing.T) {
 	nodes, _ := startTestCluster(t, 3, 0, 0)
 	leader, followers := waitForLeader(t, nodes, 5*time.Second)
 	follower := followers[0]
+
+	// Wait until the follower has observed the leader's heartbeat so
+	// LeaderInfo() is populated before asserting the redirect address.
+	waitUntil(t, 5*time.Second, "follower to learn leader address", func() bool {
+		id, addr := follower.LeaderInfo()
+		return id == leader.NodeID() && addr == leader.LocalAddr()
+	})
 
 	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 
@@ -571,5 +580,194 @@ func TestRaftConcurrentWrites(t *testing.T) {
 	}
 	if objs, err := leader.ListObjects("conc", ""); err != nil || len(objs) != workers {
 		t.Fatalf("ListObjects = (%d, %v), want %d", len(objs), err, workers)
+	}
+}
+
+func TestRaftFSMStorageFailureTakesFollowerOutOfService(t *testing.T) {
+	nodes, _ := startTestCluster(t, 3, 0, 0)
+	leader, followers := waitForLeader(t, nodes, 5*time.Second)
+	victim := followers[0]
+
+	now := time.Date(2026, 11, 30, 15, 0, 0, 0, time.UTC)
+	if err := leader.CreateBucket("ok-bkt", now); err != nil {
+		t.Fatalf("CreateBucket(ok-bkt): %v", err)
+	}
+	// Deterministic rejection must advance lastApplied and keep all nodes healthy.
+	if err := leader.CreateBucket("ok-bkt", now); !errors.Is(err, metadata.ErrBucketAlreadyExists) {
+		t.Fatalf("duplicate CreateBucket = %v, want ErrBucketAlreadyExists", err)
+	}
+	commitIdx := leader.CommitIndex()
+	waitUntil(t, 5*time.Second, "victim replicate initial entries", func() bool {
+		return victim.AppliedIndex() >= commitIdx
+	})
+	if victim.FaultErr() != nil {
+		t.Fatalf("victim faulted after deterministic rejection: %v", victim.FaultErr())
+	}
+
+	lastBeforeFault := victim.fsm.lastApplied.Load()
+
+	// Simulate a local metadata.db storage failure on the follower.
+	victim.fsm.mu.Lock()
+	_ = victim.fsm.handler.Close()
+	victim.fsm.mu.Unlock()
+
+	// Leader commits a new entry with the remaining healthy follower.
+	if err := leader.CreateBucket("after-fault", now.Add(time.Second)); err != nil {
+		t.Fatalf("CreateBucket(after-fault): %v", err)
+	}
+	nextCommitIdx := leader.CommitIndex()
+
+	// Victim must fault, shut down out of service, and NOT advance lastApplied.
+	waitUntil(t, 5*time.Second, "victim FSM fault", func() bool {
+		return victim.FaultErr() != nil && victim.closed.Load()
+	})
+	if !errors.Is(victim.FaultErr(), ErrFSMFaulted) {
+		t.Fatalf("victim.FaultErr() = %v, want ErrFSMFaulted", victim.FaultErr())
+	}
+
+	lastAfterFault := victim.fsm.lastApplied.Load()
+	if lastAfterFault != lastBeforeFault || lastAfterFault >= nextCommitIdx {
+		t.Fatalf("victim lastApplied advanced on storage failure: before=%d after=%d commit=%d",
+			lastBeforeFault, lastAfterFault, nextCommitIdx)
+	}
+
+	if _, err := victim.LocalChunkRefCount("any"); !errors.Is(err, ErrFSMFaulted) {
+		t.Fatalf("victim LocalChunkRefCount err = %v, want ErrFSMFaulted", err)
+	}
+	if _, err := victim.ListBuckets(); !errors.Is(err, ErrFSMFaulted) {
+		t.Fatalf("victim ListBuckets err = %v, want ErrFSMFaulted", err)
+	}
+	if err := victim.CreateBucket("nope", now); !errors.Is(err, ErrFSMFaulted) {
+		t.Fatalf("victim CreateBucket err = %v, want ErrFSMFaulted", err)
+	}
+}
+
+type blockingSnapshotSink struct {
+	id        string
+	buf       bytes.Buffer
+	started   chan struct{}
+	release   chan struct{}
+	startOnce sync.Once
+	canceled  atomic.Bool
+}
+
+func (s *blockingSnapshotSink) ID() string { return s.id }
+
+func (s *blockingSnapshotSink) Write(p []byte) (int, error) {
+	n, err := s.buf.Write(p)
+	s.startOnce.Do(func() {
+		close(s.started)
+		<-s.release
+	})
+	return n, err
+}
+
+func (s *blockingSnapshotSink) Close() error { return nil }
+
+func (s *blockingSnapshotSink) Cancel() error {
+	s.canceled.Store(true)
+	return nil
+}
+
+func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
+	nodes, _ := startTestCluster(t, 1, 0, 0)
+	leader, _ := waitForLeader(t, nodes, 5*time.Second)
+
+	now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	if err := leader.CreateBucket("grow", now); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if _, err := leader.PutObjectVersionConditional(&models.ObjectManifest{
+		Bucket:    "grow",
+		Key:       "before-snap",
+		Size:      10,
+		ETag:      "etag-before",
+		Chunks:    []string{"chunk-before"},
+		CreatedAt: now.Unix(),
+	}, "", "", now); err != nil {
+		t.Fatalf("PutObjectVersionConditional(before-snap): %v", err)
+	}
+
+	snap, err := leader.fsm.Snapshot()
+	if err != nil {
+		t.Fatalf("fsm.Snapshot: %v", err)
+	}
+	defer snap.Release()
+
+	sink := &blockingSnapshotSink{
+		id:      "slow-sink-1",
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	persistErrCh := make(chan error, 1)
+	go func() {
+		persistErrCh <- snap.Persist(sink)
+	}()
+
+	select {
+	case <-sink.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow snapshot sink to begin receiving bytes")
+	}
+
+	// While Persist(sink) is blocked mid-stream, perform growth-triggering writes
+	// (>256 KiB of metadata so bbolt must remap/grow its file) and reads.
+	doneCh := make(chan error, 1)
+	go func() {
+		bigETag := strings.Repeat("x", 2048)
+		for i := range 160 {
+			key := fmt.Sprintf("grow-%03d", i)
+			if _, err := leader.PutObjectVersionConditional(&models.ObjectManifest{
+				Bucket:    "grow",
+				Key:       key,
+				Size:      int64(i + 1),
+				ETag:      bigETag,
+				Chunks:    []string{fmt.Sprintf("chunk-grow-%03d", i)},
+				CreatedAt: now.Add(time.Duration(i+1) * time.Second).Unix(),
+			}, "", "", now.Add(time.Duration(i+1)*time.Second)); err != nil {
+				doneCh <- fmt.Errorf("growth write %s: %w", key, err)
+				return
+			}
+		}
+		objs, err := leader.ListObjects("grow", "")
+		if err != nil {
+			doneCh <- fmt.Errorf("ListObjects during slow snapshot: %w", err)
+			return
+		}
+		if len(objs) != 161 {
+			doneCh <- fmt.Errorf("ListObjects len = %d, want 161", len(objs))
+			return
+		}
+		doneCh <- nil
+	}()
+
+	select {
+	case err := <-doneCh:
+		if err != nil {
+			close(sink.release)
+			t.Fatalf("growth writes/reads failed while snapshot sink was blocked: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		close(sink.release)
+		t.Fatal("growth-triggering writes or reads stalled while slow snapshot sink was blocked")
+	}
+
+	close(sink.release)
+	if err := <-persistErrCh; err != nil {
+		t.Fatalf("snap.Persist: %v", err)
+	}
+
+	// Verify the persisted snapshot captured the exact pre-growth point-in-time state.
+	restored, err := metadata.NewMetadataHandler(filepath.Join(t.TempDir(), "restored.db"))
+	if err != nil {
+		t.Fatalf("NewMetadataHandler(restored): %v", err)
+	}
+	defer func() { _ = restored.Close() }()
+	if err := restored.ReplaceFromSnapshot(bytes.NewReader(sink.buf.Bytes())); err != nil {
+		t.Fatalf("ReplaceFromSnapshot: %v", err)
+	}
+	objs, err := restored.ListObjects("grow", "")
+	if err != nil || len(objs) != 1 || objs[0].Key != "before-snap" {
+		t.Fatalf("restored objects = (%v, %v), want only before-snap", objs, err)
 	}
 }
