@@ -1185,7 +1185,21 @@ func (s *ObjectService) GarbageCollect() error {
 
 	clearFromQueue := make([]string, 0, len(fromQueue))
 	for _, chunkID := range candidates {
-		mt, ok := s.blob.StatChunk(chunkID)
+		var mt time.Time
+		var ok bool
+		if gcStatter, hasGCStat := s.blob.(interface {
+			StatChunkForGC(chunkID string) (time.Time, bool, error)
+		}); hasGCStat {
+			var statErr error
+			mt, ok, statErr = gcStatter.StatChunkForGC(chunkID)
+			if statErr != nil {
+				deleteErrors++
+				slog.Warn("garbage_collect_stat_failed", "chunk_id", chunkID, "error", statErr)
+				continue
+			}
+		} else {
+			mt, ok = s.blob.StatChunk(chunkID)
+		}
 		if !ok {
 			if _, queued := fromQueue[chunkID]; queued {
 				clearFromQueue = append(clearFromQueue, chunkID)
