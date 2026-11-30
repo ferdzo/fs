@@ -2,15 +2,19 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"fs/api"
 	"fs/auth"
+	"fs/cluster/raftmeta"
 	"fs/logging"
 	"fs/metadata"
 	"fs/service"
 	"fs/storage"
 	"fs/utils"
+	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,11 +23,19 @@ import (
 )
 
 func RunServer(ctx context.Context) error {
+	return RunServerWithConfig(ctx, utils.NewConfig())
+}
+
+// RunServerWithConfig boots an fs server using the provided configuration.
+// It is exported so integration tests can start multiple nodes in-process.
+func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if config == nil {
+		config = utils.NewConfig()
+	}
 
-	config := utils.NewConfig()
 	logConfig := logging.ConfigFromValues(config.LogLevel, config.LogFormat, config.AuditLog)
 	authConfig := auth.ConfigFromValues(
 		config.AuthEnabled,
@@ -52,71 +64,127 @@ func RunServer(ctx context.Context) error {
 		"metrics_address", config.MetricsAddress,
 		"metrics_port", config.MetricsPort,
 		"storage_backend", config.StorageBackend,
+		"cluster_enabled", config.ClusterEnabled,
+		"cluster_node_id", config.ClusterNodeID,
 	)
+
+	if err := config.ValidateCluster(); err != nil {
+		logger.Error("invalid_cluster_config", "error", err)
+		return err
+	}
 
 	if err := os.MkdirAll(config.DataPath, 0o755); err != nil {
 		logger.Error("failed_to_prepare_data_path", "path", config.DataPath, "error", err)
 		return err
 	}
 
-	dbPath := filepath.Join(config.DataPath, "metadata.db")
-	metadataHandler, err := metadata.NewMetadataHandler(dbPath)
-	if err != nil {
-		logger.Error("failed_to_initialize_metadata_handler", "error", err)
-		return err
-	}
+	var (
+		metaStore   service.MetadataStore
+		authStore   auth.Store
+		raftStore   *raftmeta.RaftMetadataStore
+		blobHandler service.ChunkStore
+		peerHandler http.Handler
+		err         error
+	)
 
-	var blobHandler service.ChunkStore
-	switch strings.ToLower(strings.TrimSpace(config.StorageBackend)) {
-	case "", "disk":
-		blobHandler, err = storage.NewBlobStore(config.DataPath, config.ChunkSize)
-	case "erasure":
-		logger.Info("erasure_storage_config",
-			"data_shards", config.ErasureDataShards,
-			"parity_shards", config.ErasureParityShards,
-			"paths_count", len(config.ErasurePaths),
-			"auto_heal", config.ErasureAutoHeal,
-			"strict_write", config.ErasureStrictWrite,
-		)
-		blobHandler, err = storage.NewErasureStore(storage.ErasureConfig{
-			Paths:        config.ErasurePaths,
-			DataShards:   config.ErasureDataShards,
-			ParityShards: config.ErasureParityShards,
-			ChunkSize:    config.ChunkSize,
-			AutoHeal:     config.ErasureAutoHeal,
-			StrictWrite:  config.ErasureStrictWrite,
+	if config.ClusterEnabled {
+		raftPeers := make([]raftmeta.PeerConfig, 0, len(config.ClusterPeers))
+		for _, p := range config.ClusterPeers {
+			raftPeers = append(raftPeers, raftmeta.PeerConfig{
+				ID:      p.ID,
+				Address: p.RaftAddr,
+			})
+		}
+		raftStore, err = raftmeta.NewRaftMetadataStore(raftmeta.Config{
+			NodeID:        config.ClusterNodeID,
+			BindAddr:      config.ClusterRaftBind,
+			AdvertiseAddr: config.ClusterRaftAdvertise,
+			DataDir:       filepath.Join(config.DataPath, "raft"),
+			Bootstrap:     config.ClusterBootstrap,
+			Peers:         raftPeers,
+			ApplyTimeout:  config.ClusterRaftApplyTimeout,
 		})
-	default:
-		err = fmt.Errorf("unsupported FS_STORAGE_BACKEND %q (expected disk or erasure)", config.StorageBackend)
-	}
-	if err != nil {
-		_ = metadataHandler.Close()
-		logger.Error("failed_to_initialize_blob_store", "backend", config.StorageBackend, "error", err)
-		return err
+		if err != nil {
+			logger.Error("failed_to_initialize_raft_metadata_store", "error", err)
+			return err
+		}
+		metaStore = raftStore
+		authStore = raftStore
+
+		blobHandler, peerHandler, err = buildClusterStorage(config)
+		if err != nil {
+			_ = raftStore.Close()
+			logger.Error("failed_to_initialize_cluster_storage", "error", err)
+			return err
+		}
+	} else {
+		dbPath := filepath.Join(config.DataPath, "metadata.db")
+		metadataHandler, err := metadata.NewMetadataHandler(dbPath)
+		if err != nil {
+			logger.Error("failed_to_initialize_metadata_handler", "error", err)
+			return err
+		}
+		metaStore = metadataHandler
+		authStore = metadataHandler
+
+		blobHandler, err = buildStandaloneStorage(config, logger)
+		if err != nil {
+			_ = metadataHandler.Close()
+			logger.Error("failed_to_initialize_blob_store", "backend", config.StorageBackend, "error", err)
+			return err
+		}
 	}
 
-	objectService := service.NewObjectService(metadataHandler, blobHandler, config.MultipartCleanupRetention, config.MaxObjectUploadBytes)
+	objectService := service.NewObjectService(metaStore, blobHandler, config.MultipartCleanupRetention, config.MaxObjectUploadBytes)
 	objectService.SetGCGrace(config.GcGrace)
-	authService, err := auth.NewService(authConfig, metadataHandler)
+	authService, err := auth.NewService(authConfig, authStore)
 	if err != nil {
-		_ = metadataHandler.Close()
+		_ = metaStore.Close()
 		logger.Error("failed_to_initialize_auth_service", "error", err)
 		return err
 	}
-	if err := authService.EnsureBootstrap(); err != nil {
-		_ = metadataHandler.Close()
-		logger.Error("failed_to_ensure_bootstrap_auth_identity", "error", err)
-		return err
+	if !config.ClusterEnabled {
+		if err := authService.EnsureBootstrap(); err != nil {
+			_ = metaStore.Close()
+			logger.Error("failed_to_ensure_bootstrap_auth_identity", "error", err)
+			return err
+		}
 	}
 
 	handler := api.NewHandler(objectService, logger, logConfig, authService, config.AdminAPIEnabled,
 		time.Duration(config.BodyReadTimeoutSeconds)*time.Second)
+
+	if raftStore != nil {
+		handler.SetHealthCheck(func() error {
+			return raftStore.FaultErr()
+		})
+	}
+
+	var peerSrv *http.Server
+	if peerHandler != nil {
+		if config.ClusterPeerBind != "" {
+			peerSrv, err = startPeerServer(ctx, config.ClusterPeerBind, peerHandler, logger)
+			if err != nil {
+				_ = metaStore.Close()
+				logger.Error("failed_to_start_peer_server", "address", config.ClusterPeerBind, "error", err)
+				return err
+			}
+			defer func() {
+				shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = peerSrv.Shutdown(shutdownCtx)
+			}()
+		} else {
+			handler.SetPeerHandler(peerHandler)
+		}
+	}
+
 	var metricsSrv *api.MetricsServer
 	if config.MetricsPort > 0 {
 		metricsAddr := net.JoinHostPort(config.MetricsAddress, strconv.Itoa(config.MetricsPort))
 		metricsSrv, err = api.StartMetricsServer(ctx, metricsAddr, logger)
 		if err != nil {
-			_ = metadataHandler.Close()
+			_ = metaStore.Close()
 			logger.Error("failed_to_start_metrics_server", "address", metricsAddr, "error", err)
 			return err
 		}
@@ -126,7 +194,12 @@ func RunServer(ctx context.Context) error {
 			_ = metricsSrv.Shutdown(shutdownCtx)
 		}()
 	}
-	addr := config.Address + ":" + strconv.Itoa(config.Port)
+
+	if raftStore != nil && authConfig.Enabled && authConfig.BootstrapAccessKey != "" {
+		go ensureClusterAuthBootstrap(ctx, raftStore, authService, logger)
+	}
+
+	addr := net.JoinHostPort(config.Address, strconv.Itoa(config.Port))
 	if config.GcEnabled {
 		go objectService.RunGC(ctx, config.GcInterval)
 	}
@@ -136,4 +209,127 @@ func RunServer(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+func buildStandaloneStorage(config *utils.Config, logger *slog.Logger) (service.ChunkStore, error) {
+	switch strings.ToLower(strings.TrimSpace(config.StorageBackend)) {
+	case "", "disk":
+		return storage.NewBlobStore(config.DataPath, config.ChunkSize)
+	case "erasure":
+		logger.Info("erasure_storage_config",
+			"data_shards", config.ErasureDataShards,
+			"parity_shards", config.ErasureParityShards,
+			"paths_count", len(config.ErasurePaths),
+			"auto_heal", config.ErasureAutoHeal,
+			"strict_write", config.ErasureStrictWrite,
+		)
+		return storage.NewErasureStore(storage.ErasureConfig{
+			Paths:        config.ErasurePaths,
+			DataShards:   config.ErasureDataShards,
+			ParityShards: config.ErasureParityShards,
+			ChunkSize:    config.ChunkSize,
+			AutoHeal:     config.ErasureAutoHeal,
+			StrictWrite:  config.ErasureStrictWrite,
+		})
+	default:
+		return nil, fmt.Errorf("unsupported FS_STORAGE_BACKEND %q (expected disk or erasure)", config.StorageBackend)
+	}
+}
+
+func buildClusterStorage(config *utils.Config) (service.ChunkStore, http.Handler, error) {
+	localShardDir := filepath.Join(config.DataPath, "shards")
+	if len(config.ErasurePaths) > 0 {
+		localShardDir = config.ErasurePaths[0]
+	}
+	localTarget, err := storage.NewLocalShardTarget(localShardDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("init local shard target: %w", err)
+	}
+	peerHandler, err := storage.NewPeerShardHandler(localTarget, storage.PeerServerOptions{
+		ClusterSecret: config.ClusterSecret,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("init peer shard handler: %w", err)
+	}
+
+	targets := make([]storage.ShardTarget, len(config.ClusterPeers))
+	for i, peer := range config.ClusterPeers {
+		if peer.ID == config.ClusterNodeID {
+			targets[i] = localTarget
+			continue
+		}
+		remote, err := storage.NewHTTPPeerTarget(peer.EffectivePeerAddr(), storage.PeerClientOptions{
+			ClusterSecret: config.ClusterSecret,
+			Timeout:       config.ClusterPeerTimeout,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("init peer shard target %q: %w", peer.ID, err)
+		}
+		targets[i] = remote
+	}
+
+	store, err := storage.NewErasureStore(storage.ErasureConfig{
+		Targets:              targets,
+		DataShards:           config.ErasureDataShards,
+		ParityShards:         config.ErasureParityShards,
+		ChunkSize:            config.ChunkSize,
+		AutoHeal:             config.ErasureAutoHeal,
+		StrictWrite:          config.ErasureStrictWrite,
+		RequestTimeout:       config.ClusterPeerTimeout,
+		AllowDegradedStartup: true,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return store, peerHandler, nil
+}
+
+func startPeerServer(ctx context.Context, addr string, peerHandler http.Handler, logger *slog.Logger) (*http.Server, error) {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           peerHandler,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	utils.Go("peer-http-serve", func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("peer_server_error", "address", addr, "error", err)
+		}
+	})
+	logger.Info("peer_server_started", "address", addr)
+	return srv, nil
+}
+
+func ensureClusterAuthBootstrap(ctx context.Context, raftStore *raftmeta.RaftMetadataStore, authService *auth.Service, logger *slog.Logger) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if raftStore.FaultErr() != nil {
+				return
+			}
+			if !raftStore.IsLeader() {
+				continue
+			}
+			err := authService.EnsureBootstrap()
+			if err == nil {
+				logger.Info("cluster_auth_bootstrap_ensured")
+				return
+			}
+			if errors.Is(err, raftmeta.ErrNotLeader) {
+				continue
+			}
+			logger.Error("cluster_auth_bootstrap_failed", "error", err)
+			return
+		}
+	}
 }

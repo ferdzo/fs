@@ -1130,6 +1130,12 @@ func (s *ObjectService) SetGCGrace(grace time.Duration) {
 }
 
 func (s *ObjectService) GarbageCollect() error {
+	// In cluster mode, only the Raft leader drives global GC sweeps so
+	// followers do not issue redundant Raft writes or shard deletes.
+	if leaderCheck, ok := s.metadata.(interface{ IsLeader() bool }); ok && !leaderCheck.IsLeader() {
+		return nil
+	}
+
 	start := time.Now()
 	success := false
 	deletedChunks := 0
@@ -1166,13 +1172,23 @@ func (s *ObjectService) GarbageCollect() error {
 	for _, cid := range candidates {
 		fromQueue[cid] = struct{}{}
 	}
+	localRefCounter, hasLocalRefCount := s.metadata.(interface {
+		LocalChunkRefCount(chunkID string) (uint64, error)
+	})
 	if lister, ok := s.blob.(interface{ ListChunks() ([]string, error) }); ok {
 		if diskChunks, listErr := lister.ListChunks(); listErr == nil {
 			for _, cid := range diskChunks {
 				if _, seen := fromQueue[cid]; seen {
 					continue
 				}
-				if refCount, refErr := s.metadata.ChunkRefCount(cid); refErr == nil && refCount == 0 {
+				var refCount uint64
+				var refErr error
+				if hasLocalRefCount {
+					refCount, refErr = localRefCounter.LocalChunkRefCount(cid)
+				} else {
+					refCount, refErr = s.metadata.ChunkRefCount(cid)
+				}
+				if refErr == nil && refCount == 0 {
 					candidates = append(candidates, cid)
 				}
 			}

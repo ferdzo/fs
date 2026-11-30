@@ -29,14 +29,15 @@ const (
 // LocalShardTarget instances) or explicit Targets (for remote HTTP peers or
 // mixed local/remote deployments).
 type ErasureConfig struct {
-	Paths          []string
-	Targets        []ShardTarget
-	DataShards     int
-	ParityShards   int
-	ChunkSize      int
-	AutoHeal       bool
-	StrictWrite    bool
-	RequestTimeout time.Duration
+	Paths                []string
+	Targets              []ShardTarget
+	DataShards           int
+	ParityShards         int
+	ChunkSize            int
+	AutoHeal             bool
+	StrictWrite          bool
+	RequestTimeout       time.Duration
+	AllowDegradedStartup bool
 }
 
 // ErasureStore implements service.ChunkStore using Reed-Solomon (K data + M
@@ -197,17 +198,22 @@ func NewErasureStore(cfg ErasureConfig) (*ErasureStore, error) {
 			// Slot/geometry mismatches fail even in degraded mode to prevent silent swaps.
 			return nil, err
 		}
-		if cfg.StrictWrite {
+		if _, isLocal := targets[slot].(*LocalShardTarget); isLocal && cfg.AllowDegradedStartup {
+			return nil, fmt.Errorf("local erasure target %d (%s) unavailable: %w", slot, targets[slot].ID(), err)
+		}
+		if cfg.StrictWrite && !cfg.AllowDegradedStartup {
 			return nil, fmt.Errorf("erasure target %d (%s) unavailable: %w", slot, targets[slot].ID(), err)
 		}
 		slog.Warn("erasure_target_unavailable", "slot", slot, "target", targets[slot].ID(), "error", err)
 	}
 
-	if cfg.StrictWrite && accessible < total {
-		return nil, fmt.Errorf("strict erasure mode requires all %d targets accessible, only %d ready", total, accessible)
-	}
-	if accessible < cfg.DataShards {
-		return nil, fmt.Errorf("erasure store requires at least %d accessible targets to operate, got %d", cfg.DataShards, accessible)
+	if !cfg.AllowDegradedStartup {
+		if cfg.StrictWrite && accessible < total {
+			return nil, fmt.Errorf("strict erasure mode requires all %d targets accessible, only %d ready", total, accessible)
+		}
+		if accessible < cfg.DataShards {
+			return nil, fmt.Errorf("erasure store requires at least %d accessible targets to operate, got %d", cfg.DataShards, accessible)
+		}
 	}
 
 	return &ErasureStore{

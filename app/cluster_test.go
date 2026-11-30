@@ -1,0 +1,182 @@
+package app_test
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"fs/app"
+	"fs/utils"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestThreeNodeClusterBootAndErasureS3(t *testing.T) {
+	const secret = "cluster-test-secret"
+	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	peers := make([]utils.ClusterPeer, 3)
+	dataDirs := make([]string, 3)
+	for i := range 3 {
+		peers[i] = utils.ClusterPeer{
+			ID:       fmt.Sprintf("node-%d", i+1),
+			HTTPAddr: fmt.Sprintf("http://127.0.0.1:%d", httpPorts[i]),
+			RaftAddr: fmt.Sprintf("127.0.0.1:%d", raftPorts[i]),
+		}
+		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 3)
+	for i := range 3 {
+		cfg := &utils.Config{
+			DataPath:                  dataDirs[i],
+			Address:                   "127.0.0.1",
+			Port:                      httpPorts[i],
+			MetricsPort:               0,
+			ChunkSize:                 32 * 1024,
+			MaxObjectUploadBytes:      64 * 1024 * 1024,
+			LogLevel:                  "error",
+			LogFormat:                 "text",
+			AuditLog:                  false,
+			BodyReadTimeoutSeconds:    30,
+			GcInterval:                time.Hour,
+			GcGrace:                   0,
+			GcEnabled:                 true,
+			MultipartCleanupRetention: time.Hour,
+			AdminAPIEnabled:           false,
+			StorageBackend:            "erasure",
+			ErasureDataShards:         2,
+			ErasureParityShards:       1,
+			ErasureAutoHeal:           true,
+			ClusterEnabled:            true,
+			ClusterNodeID:             peers[i].ID,
+			ClusterSecret:             secret,
+			ClusterRaftBind:           peers[i].RaftAddr,
+			ClusterBootstrap:          true,
+			ClusterPeers:              peers,
+			ClusterPeerTimeout:        5 * time.Second,
+			ClusterRaftApplyTimeout:   5 * time.Second,
+		}
+		go func(c *utils.Config) {
+			errCh <- app.RunServerWithConfig(ctx, c)
+		}(cfg)
+	}
+
+	t.Cleanup(func() {
+		cancel()
+		for range 3 {
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Errorf("cluster node exited with error: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("timed out waiting for cluster node shutdown")
+			}
+		}
+	})
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// All 3 nodes (leader + followers) must report 200 ok on /healthz.
+	deadline := time.Now().Add(10 * time.Second)
+	for _, peer := range peers {
+		for {
+			resp, err := client.Get(peer.HTTPAddr + "/healthz")
+			if err == nil && resp.StatusCode == http.StatusOK {
+				_ = resp.Body.Close()
+				break
+			}
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s /healthz", peer.HTTPAddr)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+
+	// Find the Raft leader by creating a bucket (PR 3B will add follower forwarding).
+	var leaderIdx = -1
+	deadline = time.Now().Add(10 * time.Second)
+	for leaderIdx == -1 && time.Now().Before(deadline) {
+		for i, peer := range peers {
+			req, _ := http.NewRequest(http.MethodPut, peer.HTTPAddr+"/cluster-bkt", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				leaderIdx = i
+				break
+			}
+		}
+		if leaderIdx == -1 {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if leaderIdx == -1 {
+		t.Fatal("failed to find Raft leader accepting PUT /cluster-bkt")
+	}
+	leaderURL := peers[leaderIdx].HTTPAddr
+
+	// Upload a multi-chunk object (>32 KiB) so shards stripe across all 3 nodes via /_peer/v1/*.
+	payload := bytes.Repeat([]byte("cluster-erasure-payload-"), 3000) // ~72 KiB
+	putReq, _ := http.NewRequest(http.MethodPut, leaderURL+"/cluster-bkt/data.bin", bytes.NewReader(payload))
+	putReq.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT object: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT object status = %d, want 200", putResp.StatusCode)
+	}
+
+	// Verify GET returns the exact payload.
+	getResp, err := client.Get(leaderURL + "/cluster-bkt/data.bin")
+	if err != nil {
+		t.Fatalf("GET object: %v", err)
+	}
+	got, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("GET object status=%d len=%d, want 200 len=%d", getResp.StatusCode, len(got), len(payload))
+	}
+
+	// Wipe one follower's shard directory and verify Reed-Solomon K=2,M=1 read still succeeds!
+	followerIdx := (leaderIdx + 1) % 3
+	if err := os.RemoveAll(filepath.Join(dataDirs[followerIdx], "shards", "blobs")); err != nil {
+		t.Fatalf("wipe follower shards: %v", err)
+	}
+	getResp2, err := client.Get(leaderURL + "/cluster-bkt/data.bin")
+	if err != nil {
+		t.Fatalf("degraded GET object: %v", err)
+	}
+	got2, _ := io.ReadAll(getResp2.Body)
+	_ = getResp2.Body.Close()
+	if getResp2.StatusCode != http.StatusOK || !bytes.Equal(got2, payload) {
+		t.Fatalf("degraded GET status=%d len=%d, want 200 len=%d", getResp2.StatusCode, len(got2), len(payload))
+	}
+}

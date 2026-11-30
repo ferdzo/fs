@@ -38,6 +38,8 @@ type Handler struct {
 	adminAPI  bool
 
 	bodyReadTimeout time.Duration
+	peerHandler     http.Handler
+	healthCheck     func() error
 }
 
 const (
@@ -83,6 +85,18 @@ func NewHandler(svc *service.ObjectService, logger *slog.Logger, logConfig loggi
 		bodyReadTimeout: timeout,
 	}
 	return h
+}
+
+// SetPeerHandler mounts an internal peer shard RPC handler (/_peer/v1/*) on
+// the server's HTTP listener outside S3 auth/XML middleware.
+func (h *Handler) SetPeerHandler(peerHandler http.Handler) {
+	h.peerHandler = peerHandler
+}
+
+// SetHealthCheck overrides the default /healthz probe (used in cluster mode so
+// healthy Raft followers report 200 without requiring Raft leadership).
+func (h *Handler) SetHealthCheck(fn func() error) {
+	h.healthCheck = fn
 }
 
 // s3Recoverer converts handler panics into S3-style XML InternalError
@@ -136,7 +150,13 @@ func (h *Handler) setupRoutes() {
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.svc.ListBuckets(); err != nil {
+	var err error
+	if h.healthCheck != nil {
+		err = h.healthCheck()
+	} else {
+		_, err = h.svc.ListBuckets()
+	}
+	if err != nil {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if r.Method != http.MethodHead {
@@ -2082,9 +2102,17 @@ func (h *Handler) Start(ctx context.Context, address string) error {
 	)
 	h.setupRoutes()
 
+	var rootHandler http.Handler = h.router
+	if h.peerHandler != nil {
+		topMux := http.NewServeMux()
+		topMux.Handle("/_peer/v1/", h.peerHandler)
+		topMux.Handle("/", h.router)
+		rootHandler = topMux
+	}
+
 	server := http.Server{
 		Addr:              address,
-		Handler:           h.router,
+		Handler:           rootHandler,
 		ReadHeaderTimeout: serverReadHeaderTimeout,
 		ReadTimeout:       serverReadTimeout,
 		WriteTimeout:      serverWriteTimeout,
