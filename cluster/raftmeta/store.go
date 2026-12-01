@@ -69,7 +69,9 @@ type RaftMetadataStore struct {
 	transport    *raft.NetworkTransport
 
 	closed          atomic.Bool
-	barrieredCommit atomic.Uint64
+	barrierMu       sync.Mutex
+	barrieredTerm   uint64
+	barrieredCommit uint64
 	closeOnce       sync.Once
 	closeErr        error
 }
@@ -180,6 +182,18 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 		return nil, fmt.Errorf("create raft tcp transport: %w", err)
 	}
 
+	// Bootstrap before starting raft.NewRaft so simultaneous multi-node startup
+	// cannot race an incoming AppendEntries against BootstrapCluster.
+	if cfg.Bootstrap && !hasState {
+		configuration := buildBootstrapConfiguration(cfg, transport.LocalAddr())
+		if err := raft.BootstrapCluster(raftCfg, logCache, boltStore, snapStore, transport, configuration); err != nil {
+			_ = transport.Close()
+			_ = boltStore.Close()
+			_ = fsm.close()
+			return nil, fmt.Errorf("bootstrap raft cluster: %w", err)
+		}
+	}
+
 	store := &RaftMetadataStore{
 		nodeID:       cfg.NodeID,
 		applyTimeout: applyTimeout,
@@ -205,14 +219,6 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 	}
 	store.raft = r
 	close(initDone)
-
-	if cfg.Bootstrap && !hasState {
-		configuration := buildBootstrapConfiguration(cfg, transport.LocalAddr())
-		if err := r.BootstrapCluster(configuration).Error(); err != nil {
-			_ = store.Close()
-			return nil, fmt.Errorf("bootstrap raft cluster: %w", err)
-		}
-	}
 
 	return store, nil
 }
@@ -352,7 +358,7 @@ func (s *RaftMetadataStore) apply(op commandOp, payload any) (*applyResponse, er
 	if err := future.Error(); err != nil {
 		return nil, s.wrapRaftErr(err)
 	}
-	advanceAtomicMax(&s.barrieredCommit, future.Index())
+	s.markBarriered(s.raft.CurrentTerm(), future.Index())
 	resp, ok := future.Response().(*applyResponse)
 	if !ok {
 		return nil, fmt.Errorf("unexpected raft apply response type %T", future.Response())
@@ -360,15 +366,25 @@ func (s *RaftMetadataStore) apply(op commandOp, payload any) (*applyResponse, er
 	return resp, nil
 }
 
-func advanceAtomicMax(dst *atomic.Uint64, val uint64) {
-	for {
-		cur := dst.Load()
-		if val <= cur {
-			return
-		}
-		if dst.CompareAndSwap(cur, val) {
-			return
-		}
+func (s *RaftMetadataStore) isBarriered(term, commitIdx uint64) bool {
+	s.barrierMu.Lock()
+	defer s.barrierMu.Unlock()
+	return term > 0 && s.barrieredTerm == term && s.barrieredCommit >= commitIdx
+}
+
+func (s *RaftMetadataStore) markBarriered(term, commitIdx uint64) {
+	if term == 0 {
+		return
+	}
+	s.barrierMu.Lock()
+	defer s.barrierMu.Unlock()
+	if term > s.barrieredTerm {
+		s.barrieredTerm = term
+		s.barrieredCommit = commitIdx
+		return
+	}
+	if term == s.barrieredTerm && commitIdx > s.barrieredCommit {
+		s.barrieredCommit = commitIdx
 	}
 }
 
@@ -379,12 +395,13 @@ func (s *RaftMetadataStore) ensureLinearizableRead() error {
 	if err := s.raft.VerifyLeader().Error(); err != nil {
 		return s.wrapRaftErr(err)
 	}
+	term := s.raft.CurrentTerm()
 	commitIdx := s.raft.CommitIndex()
-	if s.raft.AppliedIndex() < commitIdx || s.barrieredCommit.Load() < commitIdx {
+	if s.raft.AppliedIndex() < commitIdx || !s.isBarriered(term, commitIdx) {
 		if err := s.raft.Barrier(s.applyTimeout).Error(); err != nil {
 			return s.wrapRaftErr(err)
 		}
-		advanceAtomicMax(&s.barrieredCommit, commitIdx)
+		s.markBarriered(term, commitIdx)
 	}
 	return s.checkAvailable()
 }

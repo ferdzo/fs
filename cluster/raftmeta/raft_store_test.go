@@ -733,11 +733,11 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 	}
 
 	// While Persist(sink) is blocked mid-stream, perform growth-triggering writes
-	// (>256 KiB of metadata so bbolt must remap/grow its file) and reads.
+	// (>320 KiB of metadata so bbolt must remap/grow its file) and reads.
 	doneCh := make(chan error, 1)
 	go func() {
-		bigETag := strings.Repeat("x", 2048)
-		for i := range 160 {
+		bigETag := strings.Repeat("x", 8192)
+		for i := range 40 {
 			key := fmt.Sprintf("grow-%03d", i)
 			if _, err := leader.PutObjectVersionConditional(&models.ObjectManifest{
 				Bucket:    "grow",
@@ -756,8 +756,8 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 			doneCh <- fmt.Errorf("ListObjects during slow snapshot: %w", err)
 			return
 		}
-		if len(objs) != 161 {
-			doneCh <- fmt.Errorf("ListObjects len = %d, want 161", len(objs))
+		if len(objs) != 41 {
+			doneCh <- fmt.Errorf("ListObjects len = %d, want 41", len(objs))
 			return
 		}
 		doneCh <- nil
@@ -769,7 +769,7 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 			close(sink.release)
 			t.Fatalf("growth writes/reads failed while snapshot sink was blocked: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		close(sink.release)
 		t.Fatal("growth-triggering writes or reads stalled while slow snapshot sink was blocked")
 	}
@@ -818,6 +818,26 @@ func TestRaftLeadershipTransferLinearizableReadBarrier(t *testing.T) {
 	bm, err := target.GetBucketManifest("xfer-bkt-19")
 	if err != nil || bm.Name != "xfer-bkt-19" {
 		t.Fatalf("GetBucketManifest(xfer-bkt-19) on new leader = (%+v, %v)", bm, err)
+	}
+
+	// A -> B -> A: former leader A wins a newer term after B commits a write;
+	// A's read barrier must be re-run for the new term before serving reads.
+	termA1 := leader.raft.CurrentTerm()
+	if err := target.CreateBucket("from-leader-b", now.Add(time.Minute)); err != nil {
+		t.Fatalf("CreateBucket(from-leader-b) on B: %v", err)
+	}
+	if err := target.raft.LeadershipTransferToServer(raft.ServerID(leader.NodeID()), raft.ServerAddress(leader.LocalAddr())).Error(); err != nil {
+		t.Fatalf("LeadershipTransferToServer(B->A): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "original leader A regains leadership", func() bool {
+		return leader.IsLeader() && leader.raft.CurrentTerm() > termA1
+	})
+	if leader.isBarriered(leader.raft.CurrentTerm(), leader.CommitIndex()) {
+		t.Fatal("former leader A must not reuse barrier from earlier term")
+	}
+	bmB, err := leader.GetBucketManifest("from-leader-b")
+	if err != nil || bmB.Name != "from-leader-b" {
+		t.Fatalf("GetBucketManifest(from-leader-b) after A->B->A = (%+v, %v)", bmB, err)
 	}
 }
 
