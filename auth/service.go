@@ -165,7 +165,10 @@ func (s *Service) AuthenticateRequest(r *http.Request) (RequestContext, error) {
 
 	identity, err := s.store.GetAuthIdentity(input.AccessKeyID)
 	if err != nil {
-		return RequestContext{}, ErrInvalidAccessKeyID
+		if errors.Is(err, metadata.ErrAuthIdentityNotFound) {
+			return RequestContext{}, ErrInvalidAccessKeyID
+		}
+		return RequestContext{}, err
 	}
 	if !strings.EqualFold(identity.Status, "active") {
 		return RequestContext{}, ErrCredentialDisabled
@@ -253,7 +256,10 @@ func (s *Service) AuthenticateRequest(r *http.Request) (RequestContext, error) {
 
 	policy, err := s.store.GetAuthPolicy(identity.AccessKeyID)
 	if err != nil {
-		return RequestContext{}, ErrAccessDenied
+		if errors.Is(err, metadata.ErrAuthPolicyNotFound) {
+			return RequestContext{}, ErrAccessDenied
+		}
+		return RequestContext{}, err
 	}
 	target := resolveTarget(r)
 	if target.Action == "" {
@@ -344,7 +350,10 @@ func (s *Service) Authorize(accessKeyID string, target RequestTarget) error {
 
 	policy, err := s.store.GetAuthPolicy(accessKeyID)
 	if err != nil {
-		return ErrAccessDenied
+		if errors.Is(err, metadata.ErrAuthPolicyNotFound) {
+			return ErrAccessDenied
+		}
+		return err
 	}
 	if !isAllowed(policy, target) {
 		return ErrAccessDenied
@@ -379,8 +388,12 @@ func (s *Service) AuthorizeBatch(accessKeyID string, action Action, bucket strin
 
 	policy, err := s.store.GetAuthPolicy(accessKeyID)
 	if err != nil {
+		mapped := err
+		if errors.Is(err, metadata.ErrAuthPolicyNotFound) {
+			mapped = ErrAccessDenied
+		}
 		for i := range errs {
-			errs[i] = ErrAccessDenied
+			errs[i] = mapped
 		}
 		return errs
 	}

@@ -128,6 +128,9 @@ func s3Recoverer(next http.Handler) http.Handler {
 
 func (h *Handler) setupRoutes() {
 	h.router.Use(bodyReadTimeoutMiddleware(h.bodyReadTimeout))
+	if h.leaderForwarder != nil {
+		h.router.Use(h.leaderForwarder.RestoreClientIPMiddleware)
+	}
 	h.router.Use(logging.HTTPMiddleware(h.logger, h.logConfig))
 	if h.leaderForwarder != nil {
 		h.router.Use(h.leaderForwarder.Middleware)

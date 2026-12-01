@@ -163,7 +163,10 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 		for _, peer := range config.ClusterPeers {
 			peerHTTPURLs[peer.ID] = peer.HTTPAddr
 		}
-		forwarder, err := api.NewLeaderForwarder(raftStore, peerHTTPURLs, logger)
+		forwarder, err := api.NewLeaderForwarder(raftStore, peerHTTPURLs, api.LeaderForwarderOptions{
+			ClusterSecret: config.ClusterSecret,
+			Logger:        logger,
+		})
 		if err != nil {
 			_ = metaStore.Close()
 			logger.Error("failed_to_initialize_leader_forwarder", "error", err)
