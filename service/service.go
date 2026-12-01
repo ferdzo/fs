@@ -50,6 +50,7 @@ var (
 	ErrEntityTooSmall         = errors.New("multipart entity too small")
 	ErrEntityTooLarge         = errors.New("entity too large")
 	ErrInvalidRange           = errors.New("invalid byte range")
+	ErrClusterGCDisabled      = errors.New("cluster garbage collection is disabled until term-fenced coordination is implemented")
 )
 
 // errRangeChunkMismatch signals that a layout that passed validation still
@@ -1130,6 +1131,14 @@ func (s *ObjectService) SetGCGrace(grace time.Duration) {
 }
 
 func (s *ObjectService) GarbageCollect() error {
+	// Unfenced local-lock GC is unsafe across Raft leadership changes because
+	// a deposed leader's in-flight shard deletion can race a new leader's write
+	// of the same chunk. Disable cluster GC until term-fenced coordination is
+	// implemented.
+	if _, isCluster := s.metadata.(interface{ IsLeader() bool }); isCluster {
+		return ErrClusterGCDisabled
+	}
+
 	start := time.Now()
 	success := false
 	deletedChunks := 0
@@ -1166,13 +1175,23 @@ func (s *ObjectService) GarbageCollect() error {
 	for _, cid := range candidates {
 		fromQueue[cid] = struct{}{}
 	}
+	localRefCounter, hasLocalRefCount := s.metadata.(interface {
+		LocalChunkRefCount(chunkID string) (uint64, error)
+	})
 	if lister, ok := s.blob.(interface{ ListChunks() ([]string, error) }); ok {
 		if diskChunks, listErr := lister.ListChunks(); listErr == nil {
 			for _, cid := range diskChunks {
 				if _, seen := fromQueue[cid]; seen {
 					continue
 				}
-				if refCount, refErr := s.metadata.ChunkRefCount(cid); refErr == nil && refCount == 0 {
+				var refCount uint64
+				var refErr error
+				if hasLocalRefCount {
+					refCount, refErr = localRefCounter.LocalChunkRefCount(cid)
+				} else {
+					refCount, refErr = s.metadata.ChunkRefCount(cid)
+				}
+				if refErr == nil && refCount == 0 {
 					candidates = append(candidates, cid)
 				}
 			}

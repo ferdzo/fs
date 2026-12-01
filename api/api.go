@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"fs/auth"
+	"fs/cluster/raftmeta"
 	"fs/logging"
 	"fs/metadata"
 	"fs/metrics"
@@ -38,6 +39,10 @@ type Handler struct {
 	adminAPI  bool
 
 	bodyReadTimeout time.Duration
+	peerHandler     http.Handler
+	healthCheck     func() error
+	leaderForwarder *LeaderForwarder
+	clusterStatus   func() ClusterStatusResponse
 }
 
 const (
@@ -85,6 +90,30 @@ func NewHandler(svc *service.ObjectService, logger *slog.Logger, logConfig loggi
 	return h
 }
 
+// SetPeerHandler mounts an internal peer shard RPC handler (/_peer/v1/*) on
+// the server's HTTP listener outside S3 auth/XML middleware.
+func (h *Handler) SetPeerHandler(peerHandler http.Handler) {
+	h.peerHandler = peerHandler
+}
+
+// SetHealthCheck overrides the default /healthz probe (used in cluster mode so
+// healthy Raft followers report 200 without requiring Raft leadership).
+func (h *Handler) SetHealthCheck(fn func() error) {
+	h.healthCheck = fn
+}
+
+// SetLeaderForwarder enables transparent HTTP forwarding from Raft followers
+// to the current Raft leader.
+func (h *Handler) SetLeaderForwarder(forwarder *LeaderForwarder) {
+	h.leaderForwarder = forwarder
+}
+
+// SetClusterStatusProvider supplies live cluster status for
+// GET /_admin/v1/cluster/status.
+func (h *Handler) SetClusterStatusProvider(fn func() ClusterStatusResponse) {
+	h.clusterStatus = fn
+}
+
 // s3Recoverer converts handler panics into S3-style XML InternalError
 // responses; plain-text 500s break AWS SDK error parsing.
 func s3Recoverer(next http.Handler) http.Handler {
@@ -107,7 +136,13 @@ func s3Recoverer(next http.Handler) http.Handler {
 
 func (h *Handler) setupRoutes() {
 	h.router.Use(bodyReadTimeoutMiddleware(h.bodyReadTimeout))
+	if h.leaderForwarder != nil {
+		h.router.Use(h.leaderForwarder.RestoreClientIPMiddleware)
+	}
 	h.router.Use(logging.HTTPMiddleware(h.logger, h.logConfig))
+	if h.leaderForwarder != nil {
+		h.router.Use(h.leaderForwarder.Middleware)
+	}
 	h.router.Use(auth.Middleware(h.authSvc, h.logger, h.logConfig.Audit, writeMappedS3Error))
 
 	h.router.Get("/healthz", h.handleHealth)
@@ -136,7 +171,13 @@ func (h *Handler) setupRoutes() {
 }
 
 func (h *Handler) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if _, err := h.svc.ListBuckets(); err != nil {
+	var err error
+	if h.healthCheck != nil {
+		err = h.healthCheck()
+	} else {
+		_, err = h.svc.ListBuckets()
+	}
+	if err != nil {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.WriteHeader(http.StatusServiceUnavailable)
 		if r.Method != http.MethodHead {
@@ -1185,6 +1226,10 @@ func (h *Handler) handlePostBucket(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if err := authErrs[i]; err != nil {
+			if errors.Is(err, raftmeta.ErrNotLeader) || errors.Is(err, raftmeta.ErrFSMFaulted) || errors.Is(err, raftmeta.ErrClosed) {
+				writeMappedS3Error(w, r, err)
+				return
+			}
 			apiErr := mapToS3Error(err)
 			response.Errors = append(response.Errors, models.DeleteError{
 				Key:     obj.Key,
@@ -2082,9 +2127,23 @@ func (h *Handler) Start(ctx context.Context, address string) error {
 	)
 	h.setupRoutes()
 
+	var rootHandler http.Handler = h.router
+	if h.peerHandler != nil {
+		// Dispatch /_peer/v1/ directly without http.ServeMux so S3 keys
+		// containing repeated slashes (e.g. dir//obj.bin) are never normalized
+		// or 307-redirected.
+		rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/_peer/v1/") {
+				h.peerHandler.ServeHTTP(w, r)
+				return
+			}
+			h.router.ServeHTTP(w, r)
+		})
+	}
+
 	server := http.Server{
 		Addr:              address,
-		Handler:           h.router,
+		Handler:           rootHandler,
 		ReadHeaderTimeout: serverReadHeaderTimeout,
 		ReadTimeout:       serverReadTimeout,
 		WriteTimeout:      serverWriteTimeout,

@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fs/auth"
+	"fs/cluster/raftmeta"
 	"fs/metadata"
 	"fs/metrics"
 	"fs/models"
@@ -37,6 +38,11 @@ var (
 		Status:  http.StatusServiceUnavailable,
 		Code:    "SlowDown",
 		Message: "Please reduce your request rate.",
+	}
+	s3ErrServiceUnavailable = s3APIError{
+		Status:  http.StatusServiceUnavailable,
+		Code:    "ServiceUnavailable",
+		Message: "Service is temporarily unavailable. Please retry.",
 	}
 	s3ErrRequestTimeout = s3APIError{
 		Status:  http.StatusBadRequest,
@@ -257,6 +263,8 @@ func mapToS3Error(err error) s3APIError {
 		return s3ErrBadDigest
 	case errors.Is(err, errInvalidDigest):
 		return s3ErrInvalidDigest
+	case errors.Is(err, raftmeta.ErrNotLeader), errors.Is(err, raftmeta.ErrFSMFaulted), errors.Is(err, raftmeta.ErrClosed):
+		return s3ErrServiceUnavailable
 	default:
 		return s3ErrInternal
 	}

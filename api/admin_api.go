@@ -64,6 +64,7 @@ type adminUserResponse struct {
 
 func (h *Handler) registerAdminRoutes() {
 	h.router.Route("/_admin/v1", func(r chi.Router) {
+		r.Get("/cluster/status", h.handleAdminClusterStatus)
 		r.Post("/gc", h.handleAdminRunGC)
 		r.Post("/users", h.handleAdminCreateUser)
 		r.Get("/users", h.handleAdminListUsers)

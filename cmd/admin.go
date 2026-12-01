@@ -50,6 +50,7 @@ func newAdminCommand(build BuildInfo) *cobra.Command {
 	cmd.AddCommand(newAdminDiagCommand(opts, build))
 	cmd.AddCommand(newAdminSnapshotCommand(opts))
 	cmd.AddCommand(newAdminErasureCommand(opts))
+	cmd.AddCommand(newAdminClusterCommand(opts))
 	return cmd
 }
 

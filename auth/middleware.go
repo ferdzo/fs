@@ -48,15 +48,17 @@ func Middleware(
 
 			resolvedCtx, err := svc.AuthenticateRequest(r)
 			if err != nil {
-				if errors.Is(err, ErrRateLimited) || !svc.AllowAuthFailure(clientIP(r.RemoteAddr)) {
-					metrics.Default.ObserveAuth("limited", "sigv4", "rate_limited")
-					w.Header().Set("Retry-After", "5")
-					if onError != nil {
-						onError(w, r, ErrRateLimited)
+				if isClientAuthFailure(err) {
+					if errors.Is(err, ErrRateLimited) || !svc.AllowAuthFailure(clientIP(r.RemoteAddr)) {
+						metrics.Default.ObserveAuth("limited", "sigv4", "rate_limited")
+						w.Header().Set("Retry-After", "5")
+						if onError != nil {
+							onError(w, r, ErrRateLimited)
+							return
+						}
+						http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 						return
 					}
-					http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-					return
 				}
 				metrics.Default.ObserveAuth("error", "sigv4", authErrorClass(err))
 				if auditEnabled && logger != nil {
@@ -214,6 +216,20 @@ func authErrorClass(err error) string {
 	default:
 		return "other"
 	}
+}
+
+func isClientAuthFailure(err error) bool {
+	return errors.Is(err, ErrRateLimited) ||
+		errors.Is(err, ErrNoAuthCredentials) ||
+		errors.Is(err, ErrUnsupportedAuthScheme) ||
+		errors.Is(err, ErrAuthorizationHeaderMalformed) ||
+		errors.Is(err, ErrInvalidAccessKeyID) ||
+		errors.Is(err, ErrCredentialDisabled) ||
+		errors.Is(err, ErrSignatureDoesNotMatch) ||
+		errors.Is(err, ErrRequestTimeTooSkewed) ||
+		errors.Is(err, ErrExpiredToken) ||
+		errors.Is(err, ErrInvalidPresign) ||
+		errors.Is(err, ErrAccessDenied)
 }
 
 func clientIP(remoteAddr string) string {

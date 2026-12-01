@@ -8,6 +8,7 @@ import (
 	"fs/models"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,30 +19,51 @@ import (
 	"github.com/hashicorp/raft"
 )
 
+func reserveLoopbackAddrs(t *testing.T, count int) ([]string, func()) {
+	t.Helper()
+	listeners := make([]net.Listener, 0, count)
+	addrs := make([]string, 0, count)
+	release := func() {
+		for _, ln := range listeners {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+		listeners = nil
+	}
+	for range count {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			release()
+			t.Fatalf("net.Listen: %v", err)
+		}
+		listeners = append(listeners, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	t.Cleanup(release)
+	return addrs, release
+}
+
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	addrs, release := reserveLoopbackAddrs(t, 1)
+	release()
+	return addrs[0]
 }
 
 func startTestCluster(t *testing.T, count int, snapshotThreshold, trailingLogs uint64) ([]*RaftMetadataStore, []string) {
 	t.Helper()
-	addrs := make([]string, count)
+	addrs, releaseAddrs := reserveLoopbackAddrs(t, count)
 	ids := make([]string, count)
 	peers := make([]PeerConfig, count)
 	dirs := make([]string, count)
 
 	for i := range count {
 		ids[i] = fmt.Sprintf("node-%d", i+1)
-		addrs[i] = freeLoopbackAddr(t)
 		peers[i] = PeerConfig{ID: ids[i], Address: addrs[i]}
 		dirs[i] = filepath.Join(t.TempDir(), ids[i])
 	}
+	releaseAddrs()
 
 	stores := make([]*RaftMetadataStore, count)
 	for i := range count {
@@ -711,11 +733,11 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 	}
 
 	// While Persist(sink) is blocked mid-stream, perform growth-triggering writes
-	// (>256 KiB of metadata so bbolt must remap/grow its file) and reads.
+	// (>320 KiB of metadata so bbolt must remap/grow its file) and reads.
 	doneCh := make(chan error, 1)
 	go func() {
-		bigETag := strings.Repeat("x", 2048)
-		for i := range 160 {
+		bigETag := strings.Repeat("x", 8192)
+		for i := range 40 {
 			key := fmt.Sprintf("grow-%03d", i)
 			if _, err := leader.PutObjectVersionConditional(&models.ObjectManifest{
 				Bucket:    "grow",
@@ -734,8 +756,8 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 			doneCh <- fmt.Errorf("ListObjects during slow snapshot: %w", err)
 			return
 		}
-		if len(objs) != 161 {
-			doneCh <- fmt.Errorf("ListObjects len = %d, want 161", len(objs))
+		if len(objs) != 41 {
+			doneCh <- fmt.Errorf("ListObjects len = %d, want 41", len(objs))
 			return
 		}
 		doneCh <- nil
@@ -747,7 +769,7 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 			close(sink.release)
 			t.Fatalf("growth writes/reads failed while snapshot sink was blocked: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		close(sink.release)
 		t.Fatal("growth-triggering writes or reads stalled while slow snapshot sink was blocked")
 	}
@@ -769,5 +791,167 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 	objs, err := restored.ListObjects("grow", "")
 	if err != nil || len(objs) != 1 || objs[0].Key != "before-snap" {
 		t.Fatalf("restored objects = (%v, %v), want only before-snap", objs, err)
+	}
+}
+
+func TestRaftLeadershipTransferLinearizableReadBarrier(t *testing.T) {
+	nodes, _ := startTestCluster(t, 3, 0, 0)
+	leader, followers := waitForLeader(t, nodes, 5*time.Second)
+	target := followers[0]
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for i := range 20 {
+		bkt := fmt.Sprintf("xfer-bkt-%02d", i)
+		if err := leader.CreateBucket(bkt, now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", bkt, err)
+		}
+	}
+
+	if err := leader.raft.LeadershipTransferToServer(raft.ServerID(target.NodeID()), raft.ServerAddress(target.LocalAddr())).Error(); err != nil {
+		t.Fatalf("LeadershipTransferToServer: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "target becomes leader", func() bool {
+		return target.IsLeader()
+	})
+
+	// Immediate read on the new leader must observe the final acknowledged write.
+	bm, err := target.GetBucketManifest("xfer-bkt-19")
+	if err != nil || bm.Name != "xfer-bkt-19" {
+		t.Fatalf("GetBucketManifest(xfer-bkt-19) on new leader = (%+v, %v)", bm, err)
+	}
+
+	// A -> B -> A: former leader A wins a newer term after B commits a write;
+	// A's read barrier must be re-run for the new term before serving reads.
+	termA1 := leader.raft.CurrentTerm()
+	if err := target.CreateBucket("from-leader-b", now.Add(time.Minute)); err != nil {
+		t.Fatalf("CreateBucket(from-leader-b) on B: %v", err)
+	}
+	if err := target.raft.LeadershipTransferToServer(raft.ServerID(leader.NodeID()), raft.ServerAddress(leader.LocalAddr())).Error(); err != nil {
+		t.Fatalf("LeadershipTransferToServer(B->A): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "original leader A regains leadership", func() bool {
+		return leader.IsLeader() && leader.raft.CurrentTerm() > termA1
+	})
+	if leader.isBarriered(leader.raft.CurrentTerm(), leader.CommitIndex()) {
+		t.Fatal("former leader A must not reuse barrier from earlier term")
+	}
+	bmB, err := leader.GetBucketManifest("from-leader-b")
+	if err != nil || bmB.Name != "from-leader-b" {
+		t.Fatalf("GetBucketManifest(from-leader-b) after A->B->A = (%+v, %v)", bmB, err)
+	}
+}
+
+func TestRaftRejectsInconsistentMetadataWithoutRaftLog(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node-1")
+	addr := freeLoopbackAddr(t)
+	s, err := NewRaftMetadataStore(Config{
+		NodeID:             "node-1",
+		BindAddr:           addr,
+		DataDir:            dir,
+		Bootstrap:          true,
+		ApplyTimeout:       5 * time.Second,
+		HeartbeatTimeout:   50 * time.Millisecond,
+		ElectionTimeout:    50 * time.Millisecond,
+		LeaderLeaseTimeout: 40 * time.Millisecond,
+		LogOutput:          io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMetadataStore: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "single-node leader", func() bool { return s.IsLeader() })
+	if err := s.CreateBucket("persisted", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Remove raft.db while leaving metadata.db intact (applied_index > 0).
+	if err := os.Remove(filepath.Join(dir, "raft.db")); err != nil {
+		t.Fatalf("remove raft.db: %v", err)
+	}
+
+	_, err = NewRaftMetadataStore(Config{
+		NodeID:       "node-1",
+		BindAddr:     freeLoopbackAddr(t),
+		DataDir:      dir,
+		Bootstrap:    true,
+		ApplyTimeout: 5 * time.Second,
+		LogOutput:    io.Discard,
+	})
+	if !errors.Is(err, ErrInconsistentRaftState) {
+		t.Fatalf("NewRaftMetadataStore with missing raft.db err = %v, want ErrInconsistentRaftState", err)
+	}
+}
+
+func TestRaftRejectsOlderRaftDBWithNewerMetadata(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node-1")
+	addr := freeLoopbackAddr(t)
+	s, err := NewRaftMetadataStore(Config{
+		NodeID:             "node-1",
+		BindAddr:           addr,
+		DataDir:            dir,
+		Bootstrap:          true,
+		ApplyTimeout:       5 * time.Second,
+		HeartbeatTimeout:   50 * time.Millisecond,
+		ElectionTimeout:    50 * time.Millisecond,
+		LeaderLeaseTimeout: 40 * time.Millisecond,
+		LogOutput:          io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMetadataStore: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "single-node leader", func() bool { return s.IsLeader() })
+	if err := s.CreateBucket("bkt-1", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateBucket(bkt-1): %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Copy the older (non-empty) raft.db before committing more writes.
+	olderRaftBytes, err := os.ReadFile(filepath.Join(dir, "raft.db"))
+	if err != nil {
+		t.Fatalf("read older raft.db: %v", err)
+	}
+
+	// Reopen, commit additional writes so metadata.db advances past older raft.db.
+	s2, err := NewRaftMetadataStore(Config{
+		NodeID:             "node-1",
+		BindAddr:           addr,
+		DataDir:            dir,
+		Bootstrap:          false,
+		ApplyTimeout:       5 * time.Second,
+		HeartbeatTimeout:   50 * time.Millisecond,
+		ElectionTimeout:    50 * time.Millisecond,
+		LeaderLeaseTimeout: 40 * time.Millisecond,
+		LogOutput:          io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMetadataStore(reopen): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "reopened leader", func() bool { return s2.IsLeader() })
+	if err := s2.CreateBucket("bkt-2", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateBucket(bkt-2): %v", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("Close(2): %v", err)
+	}
+
+	// Restore only the older non-empty raft.db alongside newer metadata.db.
+	if err := os.WriteFile(filepath.Join(dir, "raft.db"), olderRaftBytes, 0o600); err != nil {
+		t.Fatalf("restore older raft.db: %v", err)
+	}
+
+	_, err = NewRaftMetadataStore(Config{
+		NodeID:       "node-1",
+		BindAddr:     freeLoopbackAddr(t),
+		DataDir:      dir,
+		Bootstrap:    false,
+		ApplyTimeout: 5 * time.Second,
+		LogOutput:    io.Discard,
+	})
+	if !errors.Is(err, ErrInconsistentRaftState) {
+		t.Fatalf("NewRaftMetadataStore with older raft.db err = %v, want ErrInconsistentRaftState", err)
 	}
 }

@@ -67,6 +67,32 @@ type adminErrorResponse struct {
 	RequestID string `json:"requestId,omitempty"`
 }
 
+type adminClusterPeerStatus struct {
+	ID       string `json:"id"`
+	HTTPAddr string `json:"httpAddr,omitempty"`
+	RaftAddr string `json:"raftAddr"`
+	PeerAddr string `json:"peerAddr,omitempty"`
+	IsSelf   bool   `json:"isSelf"`
+	IsLeader bool   `json:"isLeader"`
+}
+
+type adminClusterStatusResponse struct {
+	Enabled         bool                     `json:"enabled"`
+	Scope           string                   `json:"scope,omitempty"`
+	NodeID          string                   `json:"nodeId,omitempty"`
+	State           string                   `json:"state,omitempty"`
+	IsLeader        bool                     `json:"isLeader"`
+	LeaderID        string                   `json:"leaderId,omitempty"`
+	LeaderAddr      string                   `json:"leaderAddr,omitempty"`
+	CommitIndex     uint64                   `json:"commitIndex"`
+	AppliedIndex    uint64                   `json:"appliedIndex"`
+	FSMAppliedIndex uint64                   `json:"fsmAppliedIndex"`
+	Fault           string                   `json:"fault,omitempty"`
+	DataShards      int                      `json:"dataShards,omitempty"`
+	ParityShards    int                      `json:"parityShards,omitempty"`
+	Peers           []adminClusterPeerStatus `json:"peers,omitempty"`
+}
+
 type adminAPIError struct {
 	StatusCode int
 	Code       string
@@ -122,6 +148,14 @@ func newAdminAPIClient(opts *adminOptions, requireCredentials bool) (*adminAPICl
 func (c *adminAPIClient) CreateUser(ctx context.Context, request createUserRequest) (*adminUserResponse, error) {
 	var out adminUserResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/_admin/v1/users", nil, request, &out, http.StatusCreated); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *adminAPIClient) ClusterStatus(ctx context.Context) (*adminClusterStatusResponse, error) {
+	var out adminClusterStatusResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/_admin/v1/cluster/status", nil, nil, &out, http.StatusOK); err != nil {
 		return nil, err
 	}
 	return &out, nil

@@ -76,10 +76,18 @@ func TestObjectServiceWithErasureStoreEndToEnd(t *testing.T) {
 		t.Fatalf("GetObject degraded mismatch: err=%v len=%d", err, len(got))
 	}
 
-	// Confirm auto-heal restored both deleted shards.
-	health, err := es.InspectChunk(c0)
-	if err != nil || health.Status != "healthy" {
-		t.Fatalf("chunk health after auto-heal = %+v, err=%v", health, err)
+	// Confirm background auto-heal restores both deleted shards.
+	healDeadline := time.Now().Add(3 * time.Second)
+	var health storage.ChunkHealth
+	for {
+		health, err = es.InspectChunk(c0)
+		if err == nil && health.Status == "healthy" {
+			break
+		}
+		if time.Now().After(healDeadline) {
+			t.Fatalf("chunk health after auto-heal = %+v, err=%v", health, err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	// Range read across chunk boundaries.
