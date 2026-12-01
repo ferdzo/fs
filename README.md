@@ -9,6 +9,18 @@ Single binary, two modes:
 - `fs server` starts the server explicitly
 - `fs admin ...` runs admin CLI commands
 
+Quickstart (single-node):
+```bash
+go build -o fs .
+DATA_PATH=./data PORT=2600 ./fs
+```
+
+Docker:
+```bash
+docker build -t fs .
+docker run --rm -p 2600:2600 -v $(pwd)/data:/data fs
+```
+
 ## Features
 
 Bucket operations:
@@ -25,7 +37,7 @@ Bucket operations:
 - `GET /{bucket}?versions` (list object versions and delete markers)
 
 Object operations:
-- `PUT /{bucket}/{key}` (supports `If-None-Match` precondition and `x-amz-copy-source` with optional `?versionId=...`)
+- `PUT /{bucket}/{key}` (supports `If-None-Match` precondition, `x-amz-copy-source` with optional `?versionId=...`, and streaming header/trailer checksum verification for `Content-MD5` and `x-amz-checksum-{sha256,sha1,crc32,crc32c}`)
 - `GET /{bucket}/{key}` (supports single-range `Range` and `?versionId=...`)
 - `HEAD /{bucket}/{key}` (supports `?versionId=...`)
 - `DELETE /{bucket}/{key}` (supports `?versionId=...`)
@@ -47,7 +59,13 @@ Authentication:
 - Local credential/policy store in bbolt
 - Bootstrap access key/secret via environment variables
 
+Storage & Clustering:
+- Single-node disk or local multi-disk Reed-Solomon erasure coding (`docs/erasure-coding.md`)
+- Multi-node clustering with Raft metadata replication (`hashicorp/raft`), HMAC-authenticated peer shard transport (`/_peer/v1/*`), and transparent follower-to-leader HTTP forwarding (`docs/clustering.md`)
+
 Admin API (JSON):
+- `GET /_admin/v1/cluster/status`
+- `POST /_admin/v1/gc`
 - `POST /_admin/v1/users`
 - `GET /_admin/v1/users`
 - `GET /_admin/v1/users/{accessKeyId}`
@@ -126,6 +144,7 @@ Admin CLI:
 - `fs admin erasure status --paths /mnt/d0,/mnt/d1,... --metadata-db /var/lib/fs/metadata.db`
 - `fs admin erasure heal --paths /mnt/d0,/mnt/d1,...`
 - `fs admin erasure recover --paths /mnt/d0,/mnt/d4,... --metadata-db /var/lib/fs/metadata.db --bucket <b> --key <k> --out <file>`
+- `fs admin cluster status`
 - `fs admin diag health`
 - `fs admin diag version`
 
@@ -142,7 +161,18 @@ Upload limits & timeouts:
 
 Reference: `auth/README.md`
 
+## Cluster Setup
+
+To run a multi-node cluster (`hashicorp/raft` metadata + distributed Reed-Solomon erasure coding + follower-to-leader forwarding), set:
+- `FS_CLUSTER_ENABLED=true` (auto-defaults `FS_STORAGE_BACKEND=erasure`)
+- `FS_CLUSTER_NODE_ID`, `FS_CLUSTER_SECRET`, `FS_CLUSTER_RAFT_BIND`, `FS_CLUSTER_BOOTSTRAP=true`
+- `FS_CLUSTER_PEERS` (`id=http_url@raft_addr[@peer_url],...`, count must equal `FS_ERASURE_DATA_SHARDS + FS_ERASURE_PARITY_SHARDS`)
+- `FS_ERASURE_DATA_SHARDS` / `FS_ERASURE_PARITY_SHARDS` (e.g. `2` / `1` for 3 nodes, `4` / `2` for 6 nodes)
+
+Full architecture, env reference, and 3-node quickstart: `docs/clustering.md`
+
 Additional docs:
+- Clustering, Raft & distributed erasure guide: `docs/clustering.md`
 - Admin OpenAPI spec: `docs/admin-api-openapi.yaml`
 - S3 compatibility matrix: `docs/s3-compatibility.md`
 - Erasure coding & recovery guide: `docs/erasure-coding.md`
@@ -167,6 +197,7 @@ Health & Metrics:
 
 - Not full S3 API coverage.
 - No lifecycle policies, replication, object lock, SSE, ACLs, or tagging.
+- Cluster garbage collection is currently disabled (`ErrClusterGCDisabled`) until term-fenced cluster GC is implemented.
 - Error and edge-case behavior is still being refined for client compatibility.
 
 ## License
