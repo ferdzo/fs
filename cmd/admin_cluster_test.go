@@ -52,16 +52,18 @@ func TestAdminClusterStatusCommand(t *testing.T) {
 
 	// 2. Active 3-node cluster text output.
 	respPayload = adminClusterStatusResponse{
-		Enabled:      true,
-		NodeID:       "node-1",
-		State:        "Leader",
-		IsLeader:     true,
-		LeaderID:     "node-1",
-		LeaderAddr:   "127.0.0.1:2601",
-		CommitIndex:  17,
-		AppliedIndex: 17,
-		DataShards:   2,
-		ParityShards: 1,
+		Enabled:         true,
+		Scope:           "leader",
+		NodeID:          "node-1",
+		State:           "Leader",
+		IsLeader:        true,
+		LeaderID:        "node-1",
+		LeaderAddr:      "127.0.0.1:2601",
+		CommitIndex:     17,
+		AppliedIndex:    17,
+		FSMAppliedIndex: 16,
+		DataShards:      2,
+		ParityShards:    1,
 		Peers: []adminClusterPeerStatus{
 			{ID: "node-1", HTTPAddr: "http://127.0.0.1:2600", RaftAddr: "127.0.0.1:2601", IsSelf: true, IsLeader: true},
 			{ID: "node-2", HTTPAddr: "http://127.0.0.1:2610", RaftAddr: "127.0.0.1:2611"},
@@ -70,9 +72,10 @@ func TestAdminClusterStatusCommand(t *testing.T) {
 	}
 	textOut := runStatus(false)
 	for _, want := range []string{
+		"scope: leader (leader-only view; follower requests forward to leader)",
 		"node: node-1 (Leader)",
 		"leader: node-1 (127.0.0.1:2601)",
-		"raft: commit=17 applied=17",
+		"raft: commit=17 dispatched=17 fsm_applied=16",
 		"erasure: K=2 M=1",
 		"leader (self)",
 		"node-2",

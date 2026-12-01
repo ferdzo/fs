@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"fs/api"
 	"fs/app"
 	"fs/utils"
 	"io"
@@ -695,6 +697,35 @@ func TestThreeNodeClusterSignedForwardingAndLeaderFailover(t *testing.T) {
 	_ = getResp.Body.Close()
 	if getResp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
 		t.Fatalf("signed GET via node-3 status=%d len=%d, want 200 len=%d", getResp.StatusCode, len(got), len(payload))
+	}
+
+	// Query GET /_admin/v1/cluster/status through the real router with SigV4
+	// auth enabled on EVERY node (including followers via forwarding), and
+	// verify unauthenticated access is rejected with 403.
+	unauthStatusResp, err := client.Get(peers[1].HTTPAddr + "/_admin/v1/cluster/status")
+	if err != nil {
+		t.Fatalf("unauth cluster status: %v", err)
+	}
+	_ = unauthStatusResp.Body.Close()
+	if unauthStatusResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauth cluster status = %d, want 403", unauthStatusResp.StatusCode)
+	}
+	for _, peer := range peers {
+		statusReq, _ := http.NewRequest(http.MethodGet, peer.HTTPAddr+"/_admin/v1/cluster/status", nil)
+		signTestS3Request(statusReq, nil, accessKey, secretKey, region, time.Now())
+		statusResp, err := client.Do(statusReq)
+		if err != nil {
+			t.Fatalf("cluster status via %s: %v", peer.ID, err)
+		}
+		var cs api.ClusterStatusResponse
+		decErr := json.NewDecoder(statusResp.Body).Decode(&cs)
+		_ = statusResp.Body.Close()
+		if statusResp.StatusCode != http.StatusOK || decErr != nil {
+			t.Fatalf("cluster status via %s: code=%d err=%v", peer.ID, statusResp.StatusCode, decErr)
+		}
+		if !cs.Enabled || cs.Scope != "leader" || !cs.IsLeader || cs.FSMAppliedIndex == 0 || len(cs.Peers) != 3 {
+			t.Fatalf("unexpected cluster status via %s: %+v", peer.ID, cs)
+		}
 	}
 
 	// Shut down node-1 and issue signed GETs during failover: must either

@@ -334,16 +334,18 @@ func buildClusterStatusProvider(raftStore *raftmeta.RaftMetadataStore, config *u
 	return func() api.ClusterStatusResponse {
 		leaderID, leaderAddr := raftStore.LeaderInfo()
 		resp := api.ClusterStatusResponse{
-			Enabled:      true,
-			NodeID:       raftStore.NodeID(),
-			State:        raftStore.State(),
-			IsLeader:     raftStore.IsLeader(),
-			LeaderID:     leaderID,
-			LeaderAddr:   leaderAddr,
-			CommitIndex:  raftStore.CommitIndex(),
-			AppliedIndex: raftStore.AppliedIndex(),
-			DataShards:   config.ErasureDataShards,
-			ParityShards: config.ErasureParityShards,
+			Enabled:         true,
+			Scope:           "leader",
+			NodeID:          raftStore.NodeID(),
+			State:           raftStore.State(),
+			IsLeader:        raftStore.IsLeader(),
+			LeaderID:        leaderID,
+			LeaderAddr:      leaderAddr,
+			CommitIndex:     raftStore.CommitIndex(),
+			AppliedIndex:    raftStore.AppliedIndex(),
+			FSMAppliedIndex: raftStore.FSMAppliedIndex(),
+			DataShards:      config.ErasureDataShards,
+			ParityShards:    config.ErasureParityShards,
 		}
 		if err := raftStore.FaultErr(); err != nil {
 			resp.Fault = err.Error()

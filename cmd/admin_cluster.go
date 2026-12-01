@@ -23,7 +23,7 @@ func newAdminClusterCommand(opts *adminOptions) *cobra.Command {
 func newAdminClusterStatusCommand(opts *adminOptions) *cobra.Command {
 	return &cobra.Command{
 		Use:   "status",
-		Short: "Show Raft leadership, indices, and peer status",
+		Short: "Show leader-scoped Raft leadership, indices, and peer status",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := newAdminAPIClient(opts, true)
 			if err != nil {
@@ -42,9 +42,14 @@ func newAdminClusterStatusCommand(opts *adminOptions) *cobra.Command {
 				_, err := fmt.Fprintln(out, "cluster: disabled (standalone mode)")
 				return err
 			}
+			scope := status.Scope
+			if scope == "" {
+				scope = "leader"
+			}
+			fmt.Fprintf(out, "scope: %s (leader-only view; follower requests forward to leader)\n", scope)
 			fmt.Fprintf(out, "node: %s (%s)\n", status.NodeID, status.State)
 			fmt.Fprintf(out, "leader: %s (%s)\n", status.LeaderID, status.LeaderAddr)
-			fmt.Fprintf(out, "raft: commit=%d applied=%d\n", status.CommitIndex, status.AppliedIndex)
+			fmt.Fprintf(out, "raft: commit=%d dispatched=%d fsm_applied=%d\n", status.CommitIndex, status.AppliedIndex, status.FSMAppliedIndex)
 			if status.DataShards > 0 || status.ParityShards > 0 {
 				fmt.Fprintf(out, "erasure: K=%d M=%d\n", status.DataShards, status.ParityShards)
 			}

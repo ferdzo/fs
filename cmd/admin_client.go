@@ -77,18 +77,20 @@ type adminClusterPeerStatus struct {
 }
 
 type adminClusterStatusResponse struct {
-	Enabled      bool                     `json:"enabled"`
-	NodeID       string                   `json:"nodeId,omitempty"`
-	State        string                   `json:"state,omitempty"`
-	IsLeader     bool                     `json:"isLeader"`
-	LeaderID     string                   `json:"leaderId,omitempty"`
-	LeaderAddr   string                   `json:"leaderAddr,omitempty"`
-	CommitIndex  uint64                   `json:"commitIndex"`
-	AppliedIndex uint64                   `json:"appliedIndex"`
-	Fault        string                   `json:"fault,omitempty"`
-	DataShards   int                      `json:"dataShards,omitempty"`
-	ParityShards int                      `json:"parityShards,omitempty"`
-	Peers        []adminClusterPeerStatus `json:"peers,omitempty"`
+	Enabled         bool                     `json:"enabled"`
+	Scope           string                   `json:"scope,omitempty"`
+	NodeID          string                   `json:"nodeId,omitempty"`
+	State           string                   `json:"state,omitempty"`
+	IsLeader        bool                     `json:"isLeader"`
+	LeaderID        string                   `json:"leaderId,omitempty"`
+	LeaderAddr      string                   `json:"leaderAddr,omitempty"`
+	CommitIndex     uint64                   `json:"commitIndex"`
+	AppliedIndex    uint64                   `json:"appliedIndex"`
+	FSMAppliedIndex uint64                   `json:"fsmAppliedIndex"`
+	Fault           string                   `json:"fault,omitempty"`
+	DataShards      int                      `json:"dataShards,omitempty"`
+	ParityShards    int                      `json:"parityShards,omitempty"`
+	Peers           []adminClusterPeerStatus `json:"peers,omitempty"`
 }
 
 type adminAPIError struct {
