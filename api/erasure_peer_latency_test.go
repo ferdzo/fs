@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log/slog"
 	"net"
@@ -23,6 +24,7 @@ func TestS3HandlerSlowPeerMultiChunkLatency(t *testing.T) {
 		chunkCount = 8
 	)
 
+	stopSlowPeer := make(chan struct{})
 	targets := make([]storage.ShardTarget, 6)
 	for i := range targets {
 		lt, err := storage.NewLocalShardTarget(t.TempDir())
@@ -39,6 +41,8 @@ func TestS3HandlerSlowPeerMultiChunkLatency(t *testing.T) {
 				if r.URL.Path != "/_peer/v1/slot" && r.URL.Path != "/_peer/v1/healthz" {
 					select {
 					case <-time.After(2 * time.Second):
+					case <-stopSlowPeer:
+						return
 					case <-r.Context().Done():
 						return
 					}
@@ -56,7 +60,9 @@ func TestS3HandlerSlowPeerMultiChunkLatency(t *testing.T) {
 			_ = s.Serve(l)
 		}(srv, ln)
 		t.Cleanup(func() {
-			_ = srv.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
 			_ = ln.Close()
 		})
 
@@ -69,6 +75,7 @@ func TestS3HandlerSlowPeerMultiChunkLatency(t *testing.T) {
 		}
 		targets[i] = pt
 	}
+	t.Cleanup(func() { close(stopSlowPeer) })
 
 	es, err := storage.NewErasureStore(storage.ErasureConfig{
 		Targets:        targets,
