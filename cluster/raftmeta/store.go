@@ -68,9 +68,10 @@ type RaftMetadataStore struct {
 	boltStore    *raftboltdb.BoltStore
 	transport    *raft.NetworkTransport
 
-	closed    atomic.Bool
-	closeOnce sync.Once
-	closeErr  error
+	closed          atomic.Bool
+	barrieredCommit atomic.Uint64
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 // NewRaftMetadataStore opens (or recovers) the Raft log/stable store and
@@ -130,6 +131,19 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 		return nil, fmt.Errorf("create raft snapshot store: %w", err)
 	}
 
+	hasState, err := raft.HasExistingState(boltStore, boltStore, snapStore)
+	if err != nil {
+		_ = boltStore.Close()
+		_ = fsm.close()
+		return nil, fmt.Errorf("check existing raft state: %w", err)
+	}
+	if !hasState && fsm.lastApplied.Load() > 0 {
+		_ = boltStore.Close()
+		_ = fsm.close()
+		return nil, fmt.Errorf("%w: metadata.db has applied_index=%d but raft log/snapshot state is missing; explicit recovery required",
+			ErrInconsistentRaftState, fsm.lastApplied.Load())
+	}
+
 	var advertise net.Addr
 	if cfg.AdvertiseAddr != "" {
 		advertise, err = net.ResolveTCPAddr("tcp", cfg.AdvertiseAddr)
@@ -173,18 +187,11 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 	store.raft = r
 	close(initDone)
 
-	if cfg.Bootstrap {
-		hasState, err := raft.HasExistingState(boltStore, boltStore, snapStore)
-		if err != nil {
+	if cfg.Bootstrap && !hasState {
+		configuration := buildBootstrapConfiguration(cfg, transport.LocalAddr())
+		if err := r.BootstrapCluster(configuration).Error(); err != nil {
 			_ = store.Close()
-			return nil, fmt.Errorf("check existing raft state: %w", err)
-		}
-		if !hasState {
-			configuration := buildBootstrapConfiguration(cfg, transport.LocalAddr())
-			if err := r.BootstrapCluster(configuration).Error(); err != nil {
-				_ = store.Close()
-				return nil, fmt.Errorf("bootstrap raft cluster: %w", err)
-			}
+			return nil, fmt.Errorf("bootstrap raft cluster: %w", err)
 		}
 	}
 
@@ -326,11 +333,24 @@ func (s *RaftMetadataStore) apply(op commandOp, payload any) (*applyResponse, er
 	if err := future.Error(); err != nil {
 		return nil, s.wrapRaftErr(err)
 	}
+	advanceAtomicMax(&s.barrieredCommit, future.Index())
 	resp, ok := future.Response().(*applyResponse)
 	if !ok {
 		return nil, fmt.Errorf("unexpected raft apply response type %T", future.Response())
 	}
 	return resp, nil
+}
+
+func advanceAtomicMax(dst *atomic.Uint64, val uint64) {
+	for {
+		cur := dst.Load()
+		if val <= cur {
+			return
+		}
+		if dst.CompareAndSwap(cur, val) {
+			return
+		}
+	}
 }
 
 func (s *RaftMetadataStore) ensureLinearizableRead() error {
@@ -340,10 +360,12 @@ func (s *RaftMetadataStore) ensureLinearizableRead() error {
 	if err := s.raft.VerifyLeader().Error(); err != nil {
 		return s.wrapRaftErr(err)
 	}
-	if s.raft.AppliedIndex() < s.raft.CommitIndex() {
+	commitIdx := s.raft.CommitIndex()
+	if s.raft.AppliedIndex() < commitIdx || s.barrieredCommit.Load() < commitIdx {
 		if err := s.raft.Barrier(s.applyTimeout).Error(); err != nil {
 			return s.wrapRaftErr(err)
 		}
+		advanceAtomicMax(&s.barrieredCommit, commitIdx)
 	}
 	return s.checkAvailable()
 }
@@ -391,9 +413,15 @@ func (s *RaftMetadataStore) Stats() map[string]string {
 	return s.raft.Stats()
 }
 
-// AppliedIndex returns the highest Raft log index applied to the local FSM.
+// AppliedIndex returns the highest Raft log index dispatched to the local FSM.
 func (s *RaftMetadataStore) AppliedIndex() uint64 {
 	return s.raft.AppliedIndex()
+}
+
+// FSMAppliedIndex returns the highest Raft log index durably committed by the
+// local metadata state machine.
+func (s *RaftMetadataStore) FSMAppliedIndex() uint64 {
+	return s.fsm.lastApplied.Load()
 }
 
 // CommitIndex returns the highest committed Raft log index known to this node.

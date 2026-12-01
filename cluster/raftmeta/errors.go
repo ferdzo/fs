@@ -16,6 +16,11 @@ var ErrClosed = errors.New("raft metadata store is closed")
 // non-deterministic storage failure and the replica was taken out of service.
 var ErrFSMFaulted = errors.New("raft state machine faulted")
 
+// ErrInconsistentRaftState is returned when metadata.db already contains
+// applied Raft entries (applied_index > 0) while the Raft log/snapshot store
+// is empty, which would cause bootstrap/replay to silently skip writes.
+var ErrInconsistentRaftState = errors.New("inconsistent raft state")
+
 // NotLeaderError reports that the local node is not currently the Raft leader
 // and includes the best-known leader ID and address when available.
 type NotLeaderError struct {

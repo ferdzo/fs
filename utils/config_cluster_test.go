@@ -69,6 +69,7 @@ func TestValidateCluster(t *testing.T) {
 		{"bad raft bind", func(c *Config) { c.ClusterRaftBind = "not-host-port" }, "FS_CLUSTER_RAFT_BIND"},
 		{"bad advertise", func(c *Config) { c.ClusterRaftAdvertise = "bad" }, "FS_CLUSTER_RAFT_ADVERTISE"},
 		{"bad peer bind", func(c *Config) { c.ClusterPeerBind = "bad" }, "FS_CLUSTER_PEER_BIND"},
+		{"peer bind missing advertised peer url", func(c *Config) { c.ClusterPeerBind = "127.0.0.1:2602" }, "explicit peer shard URL"},
 		{"disk backend rejected", func(c *Config) { c.StorageBackend = "disk" }, "erasure"},
 		{"missing peers", func(c *Config) { c.ClusterPeers = nil }, "FS_CLUSTER_PEERS"},
 		{"duplicate peer id", func(c *Config) { c.ClusterPeers[2].ID = "node-1" }, "duplicate"},

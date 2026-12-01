@@ -2104,10 +2104,16 @@ func (h *Handler) Start(ctx context.Context, address string) error {
 
 	var rootHandler http.Handler = h.router
 	if h.peerHandler != nil {
-		topMux := http.NewServeMux()
-		topMux.Handle("/_peer/v1/", h.peerHandler)
-		topMux.Handle("/", h.router)
-		rootHandler = topMux
+		// Dispatch /_peer/v1/ directly without http.ServeMux so S3 keys
+		// containing repeated slashes (e.g. dir//obj.bin) are never normalized
+		// or 307-redirected.
+		rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/_peer/v1/") {
+				h.peerHandler.ServeHTTP(w, r)
+				return
+			}
+			h.router.ServeHTTP(w, r)
+		})
 	}
 
 	server := http.Server{

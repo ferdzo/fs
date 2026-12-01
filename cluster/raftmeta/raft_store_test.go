@@ -8,6 +8,7 @@ import (
 	"fs/models"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -769,5 +770,75 @@ func TestRaftSlowSnapshotSinkDoesNotStallGrowthWriteOrReads(t *testing.T) {
 	objs, err := restored.ListObjects("grow", "")
 	if err != nil || len(objs) != 1 || objs[0].Key != "before-snap" {
 		t.Fatalf("restored objects = (%v, %v), want only before-snap", objs, err)
+	}
+}
+
+func TestRaftLeadershipTransferLinearizableReadBarrier(t *testing.T) {
+	nodes, _ := startTestCluster(t, 3, 0, 0)
+	leader, followers := waitForLeader(t, nodes, 5*time.Second)
+	target := followers[0]
+
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for i := range 20 {
+		bkt := fmt.Sprintf("xfer-bkt-%02d", i)
+		if err := leader.CreateBucket(bkt, now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("CreateBucket(%s): %v", bkt, err)
+		}
+	}
+
+	if err := leader.raft.LeadershipTransferToServer(raft.ServerID(target.NodeID()), raft.ServerAddress(target.LocalAddr())).Error(); err != nil {
+		t.Fatalf("LeadershipTransferToServer: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "target becomes leader", func() bool {
+		return target.IsLeader()
+	})
+
+	// Immediate read on the new leader must observe the final acknowledged write.
+	bm, err := target.GetBucketManifest("xfer-bkt-19")
+	if err != nil || bm.Name != "xfer-bkt-19" {
+		t.Fatalf("GetBucketManifest(xfer-bkt-19) on new leader = (%+v, %v)", bm, err)
+	}
+}
+
+func TestRaftRejectsInconsistentMetadataWithoutRaftLog(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node-1")
+	addr := freeLoopbackAddr(t)
+	s, err := NewRaftMetadataStore(Config{
+		NodeID:             "node-1",
+		BindAddr:           addr,
+		DataDir:            dir,
+		Bootstrap:          true,
+		ApplyTimeout:       5 * time.Second,
+		HeartbeatTimeout:   50 * time.Millisecond,
+		ElectionTimeout:    50 * time.Millisecond,
+		LeaderLeaseTimeout: 40 * time.Millisecond,
+		LogOutput:          io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMetadataStore: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "single-node leader", func() bool { return s.IsLeader() })
+	if err := s.CreateBucket("persisted", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateBucket: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Remove raft.db while leaving metadata.db intact (applied_index > 0).
+	if err := os.Remove(filepath.Join(dir, "raft.db")); err != nil {
+		t.Fatalf("remove raft.db: %v", err)
+	}
+
+	_, err = NewRaftMetadataStore(Config{
+		NodeID:       "node-1",
+		BindAddr:     freeLoopbackAddr(t),
+		DataDir:      dir,
+		Bootstrap:    true,
+		ApplyTimeout: 5 * time.Second,
+		LogOutput:    io.Discard,
+	})
+	if !errors.Is(err, ErrInconsistentRaftState) {
+		t.Fatalf("NewRaftMetadataStore with missing raft.db err = %v, want ErrInconsistentRaftState", err)
 	}
 }

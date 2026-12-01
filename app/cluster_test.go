@@ -165,6 +165,35 @@ func TestThreeNodeClusterBootAndErasureS3(t *testing.T) {
 		t.Fatalf("GET object status=%d len=%d, want 200 len=%d", getResp.StatusCode, len(got), len(payload))
 	}
 
+	// Exact-key PUT/GET with repeated slashes (dir//obj.bin) must NOT be 307-redirected by peer routing.
+	exactBody := []byte("exact-key-with-double-slash")
+	exactPut, _ := http.NewRequest(http.MethodPut, leaderURL+"/cluster-bkt/dir//obj.bin", bytes.NewReader(exactBody))
+	exactPut.Header.Set("Content-Length", strconv.Itoa(len(exactBody)))
+	noRedirectClient := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	exactPutResp, err := noRedirectClient.Do(exactPut)
+	if err != nil {
+		t.Fatalf("PUT dir//obj.bin: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, exactPutResp.Body)
+	_ = exactPutResp.Body.Close()
+	if exactPutResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT dir//obj.bin status = %d, want 200 (must not redirect)", exactPutResp.StatusCode)
+	}
+	exactGetResp, err := noRedirectClient.Get(leaderURL + "/cluster-bkt/dir//obj.bin")
+	if err != nil {
+		t.Fatalf("GET dir//obj.bin: %v", err)
+	}
+	exactGot, _ := io.ReadAll(exactGetResp.Body)
+	_ = exactGetResp.Body.Close()
+	if exactGetResp.StatusCode != http.StatusOK || !bytes.Equal(exactGot, exactBody) {
+		t.Fatalf("GET dir//obj.bin status=%d body=%q, want 200 %q", exactGetResp.StatusCode, string(exactGot), string(exactBody))
+	}
+
 	// Wipe one follower's shard directory and verify Reed-Solomon K=2,M=1 read still succeeds!
 	followerIdx := (leaderIdx + 1) % 3
 	if err := os.RemoveAll(filepath.Join(dataDirs[followerIdx], "shards", "blobs")); err != nil {
@@ -178,5 +207,121 @@ func TestThreeNodeClusterBootAndErasureS3(t *testing.T) {
 	_ = getResp2.Body.Close()
 	if getResp2.StatusCode != http.StatusOK || !bytes.Equal(got2, payload) {
 		t.Fatalf("degraded GET status=%d len=%d, want 200 len=%d", getResp2.StatusCode, len(got2), len(payload))
+	}
+}
+
+func TestThreeNodeClusterDedicatedPeerBind(t *testing.T) {
+	const secret = "dedicated-peer-secret"
+	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	peerPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	peers := make([]utils.ClusterPeer, 3)
+	dataDirs := make([]string, 3)
+	for i := range 3 {
+		peers[i] = utils.ClusterPeer{
+			ID:       fmt.Sprintf("node-%d", i+1),
+			HTTPAddr: fmt.Sprintf("http://127.0.0.1:%d", httpPorts[i]),
+			RaftAddr: fmt.Sprintf("127.0.0.1:%d", raftPorts[i]),
+			PeerAddr: fmt.Sprintf("http://127.0.0.1:%d", peerPorts[i]),
+		}
+		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 3)
+	for i := range 3 {
+		cfg := &utils.Config{
+			DataPath:                  dataDirs[i],
+			Address:                   "127.0.0.1",
+			Port:                      httpPorts[i],
+			MetricsPort:               0,
+			ChunkSize:                 32 * 1024,
+			MaxObjectUploadBytes:      64 * 1024 * 1024,
+			LogLevel:                  "error",
+			LogFormat:                 "text",
+			AuditLog:                  false,
+			BodyReadTimeoutSeconds:    30,
+			GcInterval:                time.Hour,
+			GcEnabled:                 false,
+			MultipartCleanupRetention: time.Hour,
+			AdminAPIEnabled:           false,
+			StorageBackend:            "erasure",
+			ErasureDataShards:         2,
+			ErasureParityShards:       1,
+			ErasureAutoHeal:           true,
+			ClusterEnabled:            true,
+			ClusterNodeID:             peers[i].ID,
+			ClusterSecret:             secret,
+			ClusterRaftBind:           peers[i].RaftAddr,
+			ClusterPeerBind:           fmt.Sprintf("127.0.0.1:%d", peerPorts[i]),
+			ClusterBootstrap:          true,
+			ClusterPeers:              peers,
+			ClusterPeerTimeout:        5 * time.Second,
+			ClusterRaftApplyTimeout:   5 * time.Second,
+		}
+		go func(c *utils.Config) {
+			errCh <- app.RunServerWithConfig(ctx, c)
+		}(cfg)
+	}
+	t.Cleanup(func() {
+		cancel()
+		for range 3 {
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Errorf("node exited with error: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("timed out waiting for dedicated-peer node shutdown")
+			}
+		}
+	})
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	var leaderURL string
+	deadline := time.Now().Add(10 * time.Second)
+	for leaderURL == "" && time.Now().Before(deadline) {
+		for _, peer := range peers {
+			req, _ := http.NewRequest(http.MethodPut, peer.HTTPAddr+"/peer-bind-bkt", nil)
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				leaderURL = peer.HTTPAddr
+				break
+			}
+		}
+		if leaderURL == "" {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if leaderURL == "" {
+		t.Fatal("failed to find leader on dedicated-peer-bind cluster")
+	}
+
+	payload := bytes.Repeat([]byte("dedicated-peer-listener-"), 2000)
+	putReq, _ := http.NewRequest(http.MethodPut, leaderURL+"/peer-bind-bkt/obj.bin", bytes.NewReader(payload))
+	putReq.Header.Set("Content-Length", strconv.Itoa(len(payload)))
+	putResp, err := client.Do(putReq)
+	if err != nil {
+		t.Fatalf("PUT: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, putResp.Body)
+	_ = putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT status = %d, want 200", putResp.StatusCode)
+	}
+
+	getResp, err := client.Get(leaderURL + "/peer-bind-bkt/obj.bin")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	got, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusOK || !bytes.Equal(got, payload) {
+		t.Fatalf("GET status=%d len=%d, want 200 len=%d", getResp.StatusCode, len(got), len(payload))
 	}
 }

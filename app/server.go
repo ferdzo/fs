@@ -202,7 +202,11 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 
 	addr := net.JoinHostPort(config.Address, strconv.Itoa(config.Port))
 	if config.GcEnabled {
-		go objectService.RunGC(ctx, config.GcInterval)
+		if config.ClusterEnabled {
+			logger.Warn("cluster_gc_disabled", "reason", "term-fenced cluster GC is not yet enabled")
+		} else {
+			go objectService.RunGC(ctx, config.GcInterval)
+		}
 	}
 
 	if err := handler.Start(ctx, addr); err != nil {

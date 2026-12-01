@@ -50,6 +50,7 @@ var (
 	ErrEntityTooSmall         = errors.New("multipart entity too small")
 	ErrEntityTooLarge         = errors.New("entity too large")
 	ErrInvalidRange           = errors.New("invalid byte range")
+	ErrClusterGCDisabled      = errors.New("cluster garbage collection is disabled until term-fenced coordination is implemented")
 )
 
 // errRangeChunkMismatch signals that a layout that passed validation still
@@ -1130,10 +1131,12 @@ func (s *ObjectService) SetGCGrace(grace time.Duration) {
 }
 
 func (s *ObjectService) GarbageCollect() error {
-	// In cluster mode, only the Raft leader drives global GC sweeps so
-	// followers do not issue redundant Raft writes or shard deletes.
-	if leaderCheck, ok := s.metadata.(interface{ IsLeader() bool }); ok && !leaderCheck.IsLeader() {
-		return nil
+	// Unfenced local-lock GC is unsafe across Raft leadership changes because
+	// a deposed leader's in-flight shard deletion can race a new leader's write
+	// of the same chunk. Disable cluster GC until term-fenced coordination is
+	// implemented.
+	if _, isCluster := s.metadata.(interface{ IsLeader() bool }); isCluster {
+		return ErrClusterGCDisabled
 	}
 
 	start := time.Now()

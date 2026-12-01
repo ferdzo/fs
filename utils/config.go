@@ -339,6 +339,9 @@ func (c *Config) ValidateCluster() error {
 		}
 		if peer.ID == c.ClusterNodeID {
 			foundSelf = true
+			if c.ClusterPeerBind != "" && peer.PeerAddr == "" {
+				return fmt.Errorf("FS_CLUSTER_PEER_BIND requires an explicit peer shard URL (@peer_url) for node %q in FS_CLUSTER_PEERS", c.ClusterNodeID)
+			}
 		}
 	}
 	if !foundSelf {
