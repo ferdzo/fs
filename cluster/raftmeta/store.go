@@ -137,11 +137,30 @@ func NewRaftMetadataStore(cfg Config) (*RaftMetadataStore, error) {
 		_ = fsm.close()
 		return nil, fmt.Errorf("check existing raft state: %w", err)
 	}
-	if !hasState && fsm.lastApplied.Load() > 0 {
+	lastLogIdx, err := boltStore.LastIndex()
+	if err != nil {
 		_ = boltStore.Close()
 		_ = fsm.close()
-		return nil, fmt.Errorf("%w: metadata.db has applied_index=%d but raft log/snapshot state is missing; explicit recovery required",
-			ErrInconsistentRaftState, fsm.lastApplied.Load())
+		return nil, fmt.Errorf("read raft last log index: %w", err)
+	}
+	snaps, err := snapStore.List()
+	if err != nil {
+		_ = boltStore.Close()
+		_ = fsm.close()
+		return nil, fmt.Errorf("list raft snapshots: %w", err)
+	}
+	var maxSnapIdx uint64
+	for _, snap := range snaps {
+		if snap.Index > maxSnapIdx {
+			maxSnapIdx = snap.Index
+		}
+	}
+	maxRaftIdx := max(lastLogIdx, maxSnapIdx)
+	if metaApplied := fsm.lastApplied.Load(); metaApplied > maxRaftIdx {
+		_ = boltStore.Close()
+		_ = fsm.close()
+		return nil, fmt.Errorf("%w: metadata.db applied_index=%d exceeds max raft index %d (last_log=%d, newest_snapshot=%d); explicit recovery required",
+			ErrInconsistentRaftState, metaApplied, maxRaftIdx, lastLogIdx, maxSnapIdx)
 	}
 
 	var advertise net.Addr

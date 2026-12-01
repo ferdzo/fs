@@ -16,21 +16,40 @@ import (
 	"time"
 )
 
-func freeTCPPort(t *testing.T) int {
+// reserveUniqueTCPPorts binds count distinct loopback TCP listeners
+// simultaneously so the OS cannot assign the same ephemeral port twice within a
+// test. Callers invoke the returned release function immediately before servers
+// bind those ports.
+func reserveUniqueTCPPorts(t *testing.T, count int) ([]int, func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
+	listeners := make([]net.Listener, 0, count)
+	ports := make([]int, 0, count)
+	release := func() {
+		for _, ln := range listeners {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+		listeners = nil
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
-	return port
+	for range count {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			release()
+			t.Fatalf("net.Listen: %v", err)
+		}
+		listeners = append(listeners, ln)
+		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	}
+	t.Cleanup(release)
+	return ports, release
 }
 
 func TestThreeNodeClusterBootAndErasureS3(t *testing.T) {
 	const secret = "cluster-test-secret"
-	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
-	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	allPorts, releasePorts := reserveUniqueTCPPorts(t, 6)
+	httpPorts := allPorts[0:3]
+	raftPorts := allPorts[3:6]
 	peers := make([]utils.ClusterPeer, 3)
 	dataDirs := make([]string, 3)
 	for i := range 3 {
@@ -42,6 +61,7 @@ func TestThreeNodeClusterBootAndErasureS3(t *testing.T) {
 		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
 	}
 
+	releasePorts()
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 3)
 	for i := range 3 {
@@ -212,9 +232,10 @@ func TestThreeNodeClusterBootAndErasureS3(t *testing.T) {
 
 func TestThreeNodeClusterDedicatedPeerBind(t *testing.T) {
 	const secret = "dedicated-peer-secret"
-	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
-	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
-	peerPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	allPorts, releasePorts := reserveUniqueTCPPorts(t, 9)
+	httpPorts := allPorts[0:3]
+	raftPorts := allPorts[3:6]
+	peerPorts := allPorts[6:9]
 	peers := make([]utils.ClusterPeer, 3)
 	dataDirs := make([]string, 3)
 	for i := range 3 {
@@ -227,6 +248,7 @@ func TestThreeNodeClusterDedicatedPeerBind(t *testing.T) {
 		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
 	}
 
+	releasePorts()
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 3)
 	for i := range 3 {

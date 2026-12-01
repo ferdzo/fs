@@ -19,30 +19,51 @@ import (
 	"github.com/hashicorp/raft"
 )
 
+func reserveLoopbackAddrs(t *testing.T, count int) ([]string, func()) {
+	t.Helper()
+	listeners := make([]net.Listener, 0, count)
+	addrs := make([]string, 0, count)
+	release := func() {
+		for _, ln := range listeners {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+		listeners = nil
+	}
+	for range count {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			release()
+			t.Fatalf("net.Listen: %v", err)
+		}
+		listeners = append(listeners, ln)
+		addrs = append(addrs, ln.Addr().String())
+	}
+	t.Cleanup(release)
+	return addrs, release
+}
+
 func freeLoopbackAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
+	addrs, release := reserveLoopbackAddrs(t, 1)
+	release()
+	return addrs[0]
 }
 
 func startTestCluster(t *testing.T, count int, snapshotThreshold, trailingLogs uint64) ([]*RaftMetadataStore, []string) {
 	t.Helper()
-	addrs := make([]string, count)
+	addrs, releaseAddrs := reserveLoopbackAddrs(t, count)
 	ids := make([]string, count)
 	peers := make([]PeerConfig, count)
 	dirs := make([]string, count)
 
 	for i := range count {
 		ids[i] = fmt.Sprintf("node-%d", i+1)
-		addrs[i] = freeLoopbackAddr(t)
 		peers[i] = PeerConfig{ID: ids[i], Address: addrs[i]}
 		dirs[i] = filepath.Join(t.TempDir(), ids[i])
 	}
+	releaseAddrs()
 
 	stores := make([]*RaftMetadataStore, count)
 	for i := range count {
@@ -840,5 +861,77 @@ func TestRaftRejectsInconsistentMetadataWithoutRaftLog(t *testing.T) {
 	})
 	if !errors.Is(err, ErrInconsistentRaftState) {
 		t.Fatalf("NewRaftMetadataStore with missing raft.db err = %v, want ErrInconsistentRaftState", err)
+	}
+}
+
+func TestRaftRejectsOlderRaftDBWithNewerMetadata(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "node-1")
+	addr := freeLoopbackAddr(t)
+	s, err := NewRaftMetadataStore(Config{
+		NodeID:             "node-1",
+		BindAddr:           addr,
+		DataDir:            dir,
+		Bootstrap:          true,
+		ApplyTimeout:       5 * time.Second,
+		HeartbeatTimeout:   50 * time.Millisecond,
+		ElectionTimeout:    50 * time.Millisecond,
+		LeaderLeaseTimeout: 40 * time.Millisecond,
+		LogOutput:          io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMetadataStore: %v", err)
+	}
+	waitUntil(t, 5*time.Second, "single-node leader", func() bool { return s.IsLeader() })
+	if err := s.CreateBucket("bkt-1", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateBucket(bkt-1): %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close(1): %v", err)
+	}
+
+	// Copy the older (non-empty) raft.db before committing more writes.
+	olderRaftBytes, err := os.ReadFile(filepath.Join(dir, "raft.db"))
+	if err != nil {
+		t.Fatalf("read older raft.db: %v", err)
+	}
+
+	// Reopen, commit additional writes so metadata.db advances past older raft.db.
+	s2, err := NewRaftMetadataStore(Config{
+		NodeID:             "node-1",
+		BindAddr:           addr,
+		DataDir:            dir,
+		Bootstrap:          false,
+		ApplyTimeout:       5 * time.Second,
+		HeartbeatTimeout:   50 * time.Millisecond,
+		ElectionTimeout:    50 * time.Millisecond,
+		LeaderLeaseTimeout: 40 * time.Millisecond,
+		LogOutput:          io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewRaftMetadataStore(reopen): %v", err)
+	}
+	waitUntil(t, 5*time.Second, "reopened leader", func() bool { return s2.IsLeader() })
+	if err := s2.CreateBucket("bkt-2", time.Now().UTC()); err != nil {
+		t.Fatalf("CreateBucket(bkt-2): %v", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("Close(2): %v", err)
+	}
+
+	// Restore only the older non-empty raft.db alongside newer metadata.db.
+	if err := os.WriteFile(filepath.Join(dir, "raft.db"), olderRaftBytes, 0o600); err != nil {
+		t.Fatalf("restore older raft.db: %v", err)
+	}
+
+	_, err = NewRaftMetadataStore(Config{
+		NodeID:       "node-1",
+		BindAddr:     freeLoopbackAddr(t),
+		DataDir:      dir,
+		Bootstrap:    false,
+		ApplyTimeout: 5 * time.Second,
+		LogOutput:    io.Discard,
+	})
+	if !errors.Is(err, ErrInconsistentRaftState) {
+		t.Fatalf("NewRaftMetadataStore with older raft.db err = %v, want ErrInconsistentRaftState", err)
 	}
 }
