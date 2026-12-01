@@ -47,7 +47,13 @@ Authentication:
 - Local credential/policy store in bbolt
 - Bootstrap access key/secret via environment variables
 
+Storage & Clustering:
+- Single-node disk or local multi-disk Reed-Solomon erasure coding (`docs/erasure-coding.md`)
+- Multi-node clustering with Raft metadata replication (`hashicorp/raft`), HMAC-authenticated peer shard transport (`/_peer/v1/*`), and transparent follower-to-leader HTTP forwarding (`docs/clustering.md`)
+
 Admin API (JSON):
+- `GET /_admin/v1/cluster/status`
+- `POST /_admin/v1/gc`
 - `POST /_admin/v1/users`
 - `GET /_admin/v1/users`
 - `GET /_admin/v1/users/{accessKeyId}`
@@ -126,6 +132,7 @@ Admin CLI:
 - `fs admin erasure status --paths /mnt/d0,/mnt/d1,... --metadata-db /var/lib/fs/metadata.db`
 - `fs admin erasure heal --paths /mnt/d0,/mnt/d1,...`
 - `fs admin erasure recover --paths /mnt/d0,/mnt/d4,... --metadata-db /var/lib/fs/metadata.db --bucket <b> --key <k> --out <file>`
+- `fs admin cluster status`
 - `fs admin diag health`
 - `fs admin diag version`
 
@@ -143,6 +150,7 @@ Upload limits & timeouts:
 Reference: `auth/README.md`
 
 Additional docs:
+- Clustering, Raft & distributed erasure guide: `docs/clustering.md`
 - Admin OpenAPI spec: `docs/admin-api-openapi.yaml`
 - S3 compatibility matrix: `docs/s3-compatibility.md`
 - Erasure coding & recovery guide: `docs/erasure-coding.md`
