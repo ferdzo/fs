@@ -358,7 +358,6 @@ func (s *RaftMetadataStore) apply(op commandOp, payload any) (*applyResponse, er
 	if err := future.Error(); err != nil {
 		return nil, s.wrapRaftErr(err)
 	}
-	s.markBarriered(s.raft.CurrentTerm(), future.Index())
 	resp, ok := future.Response().(*applyResponse)
 	if !ok {
 		return nil, fmt.Errorf("unexpected raft apply response type %T", future.Response())
@@ -401,7 +400,9 @@ func (s *RaftMetadataStore) ensureLinearizableRead() error {
 		if err := s.raft.Barrier(s.applyTimeout).Error(); err != nil {
 			return s.wrapRaftErr(err)
 		}
-		s.markBarriered(term, commitIdx)
+		if s.raft.CurrentTerm() == term {
+			s.markBarriered(term, commitIdx)
+		}
 	}
 	return s.checkAvailable()
 }
