@@ -2,9 +2,11 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"fs/auth"
 	"fs/cluster/raftmeta"
+	"fs/logging"
 	"fs/models"
 	"io"
 	"net/http"
@@ -12,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5"
 )
 
 type stubLeaderResolver struct {
@@ -291,5 +295,34 @@ func TestAuthLookupPreservesNotLeaderAs503(t *testing.T) {
 		if !strings.Contains(rr.Body.String(), "<Code>ServiceUnavailable</Code>") {
 			t.Fatalf("attempt %d expected ServiceUnavailable, got %s", i, rr.Body.String())
 		}
+	}
+}
+
+func TestBatchDeleteAuthNotLeaderReturnsHTTP503(t *testing.T) {
+	masterKey := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	cfg := auth.ConfigFromValues(true, "us-east-1", 0, 0, masterKey, "root", "secret", "", 10)
+	authSvc, err := auth.NewService(cfg, failingAuthStore{err: &raftmeta.NotLeaderError{LeaderID: "node-1"}})
+	if err != nil {
+		t.Fatalf("auth.NewService: %v", err)
+	}
+
+	h := NewHandler(nil, nil, logging.Config{}, authSvc, false)
+	body := `<Delete><Object><Key>a</Key></Object><Object><Key>b</Key></Object></Delete>`
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:2600/my-bkt?delete", strings.NewReader(body))
+	req = req.WithContext(auth.WithRequestContext(req.Context(), auth.RequestContext{
+		Authenticated: true,
+		AccessKeyID:   "root",
+	}))
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("bucket", "my-bkt")
+	req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+	rr := httptest.NewRecorder()
+	h.handlePostBucket(rr, req)
+
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("batch delete auth NotLeader status = %d, want 503 (body=%s)", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), "<Code>ServiceUnavailable</Code>") {
+		t.Fatalf("expected S3 XML ServiceUnavailable, got %s", rr.Body.String())
 	}
 }

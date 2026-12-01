@@ -355,8 +355,9 @@ func TestThreeNodeClusterDedicatedPeerBind(t *testing.T) {
 
 func TestThreeNodeClusterFollowerForwardingAndLeaderFailover(t *testing.T) {
 	const secret = "forward-test-secret"
-	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
-	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	allPorts, releasePorts := reserveUniqueTCPPorts(t, 6)
+	httpPorts := allPorts[0:3]
+	raftPorts := allPorts[3:6]
 	peers := make([]utils.ClusterPeer, 3)
 	dataDirs := make([]string, 3)
 	for i := range 3 {
@@ -368,6 +369,7 @@ func TestThreeNodeClusterFollowerForwardingAndLeaderFailover(t *testing.T) {
 		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
 	}
 
+	releasePorts()
 	nodeCtxs := make([]context.Context, 3)
 	nodeCancels := make([]context.CancelFunc, 3)
 	errChs := make([]chan error, 3)
@@ -565,8 +567,9 @@ func TestThreeNodeClusterSignedForwardingAndLeaderFailover(t *testing.T) {
 	)
 	masterKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x42}, 32))
 
-	httpPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
-	raftPorts := []int{freeTCPPort(t), freeTCPPort(t), freeTCPPort(t)}
+	allPorts, releasePorts := reserveUniqueTCPPorts(t, 6)
+	httpPorts := allPorts[0:3]
+	raftPorts := allPorts[3:6]
 	peers := make([]utils.ClusterPeer, 3)
 	dataDirs := make([]string, 3)
 	for i := range 3 {
@@ -578,6 +581,7 @@ func TestThreeNodeClusterSignedForwardingAndLeaderFailover(t *testing.T) {
 		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
 	}
 
+	releasePorts()
 	nodeCtxs := make([]context.Context, 3)
 	nodeCancels := make([]context.CancelFunc, 3)
 	errChs := make([]chan error, 3)

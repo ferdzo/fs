@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"fs/auth"
+	"fs/cluster/raftmeta"
 	"fs/logging"
 	"fs/metadata"
 	"fs/metrics"
@@ -1218,6 +1219,10 @@ func (h *Handler) handlePostBucket(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if err := authErrs[i]; err != nil {
+			if errors.Is(err, raftmeta.ErrNotLeader) || errors.Is(err, raftmeta.ErrFSMFaulted) || errors.Is(err, raftmeta.ErrClosed) {
+				writeMappedS3Error(w, r, err)
+				return
+			}
 			apiErr := mapToS3Error(err)
 			response.Errors = append(response.Errors, models.DeleteError{
 				Key:     obj.Key,

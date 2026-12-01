@@ -37,6 +37,13 @@ type LeaderResolver interface {
 
 // LeaderForwarderOptions configures timeouts and peer authentication for
 // LeaderForwarder.
+//
+// ResponseHeaderTimeout bounds how long a follower waits for the leader to
+// return response headers after the request body finishes streaming (it does
+// not impose a total timeout on streaming uploads). Note that a 503 returned
+// after ResponseHeaderTimeout or a leader disconnect does not guarantee the
+// leader did not commit the write; clients retrying non-idempotent mutations
+// should account for indeterminate outcomes.
 type LeaderForwarderOptions struct {
 	ClusterSecret         string
 	DialTimeout           time.Duration

@@ -72,6 +72,7 @@ type Config struct {
 	ClusterPeers              []ClusterPeer
 	ClusterPeerTimeout        time.Duration
 	ClusterRaftApplyTimeout   time.Duration
+	ClusterForwardTimeout     time.Duration
 }
 
 func NewConfig() *Config {
@@ -121,6 +122,7 @@ func NewConfig() *Config {
 		ClusterPeers:            parseClusterPeers(os.Getenv("FS_CLUSTER_PEERS")),
 		ClusterPeerTimeout:      time.Duration(envIntRange("FS_CLUSTER_PEER_TIMEOUT_MS", 5000, 100, 60000)) * time.Millisecond,
 		ClusterRaftApplyTimeout: time.Duration(envIntRange("FS_CLUSTER_RAFT_APPLY_TIMEOUT_MS", 10000, 500, 60000)) * time.Millisecond,
+		ClusterForwardTimeout:   time.Duration(envIntRange("FS_CLUSTER_FORWARD_TIMEOUT_SECONDS", 30, 1, 3600)) * time.Second,
 	}
 
 	if config.LogFormat != "json" && config.LogFormat != "text" {

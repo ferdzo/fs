@@ -164,8 +164,9 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 			peerHTTPURLs[peer.ID] = peer.HTTPAddr
 		}
 		forwarder, err := api.NewLeaderForwarder(raftStore, peerHTTPURLs, api.LeaderForwarderOptions{
-			ClusterSecret: config.ClusterSecret,
-			Logger:        logger,
+			ClusterSecret:         config.ClusterSecret,
+			ResponseHeaderTimeout: config.ClusterForwardTimeout,
+			Logger:                logger,
 		})
 		if err != nil {
 			_ = metaStore.Close()
