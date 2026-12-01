@@ -174,6 +174,7 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 			return err
 		}
 		handler.SetLeaderForwarder(forwarder)
+		handler.SetClusterStatusProvider(buildClusterStatusProvider(raftStore, config))
 	}
 
 	var peerSrv *http.Server
@@ -323,6 +324,48 @@ func startPeerServer(ctx context.Context, addr string, peerHandler http.Handler,
 	})
 	logger.Info("peer_server_started", "address", addr)
 	return srv, nil
+}
+
+func buildClusterStatusProvider(raftStore *raftmeta.RaftMetadataStore, config *utils.Config) func() api.ClusterStatusResponse {
+	peerMeta := make(map[string]utils.ClusterPeer, len(config.ClusterPeers))
+	for _, p := range config.ClusterPeers {
+		peerMeta[p.ID] = p
+	}
+	return func() api.ClusterStatusResponse {
+		leaderID, leaderAddr := raftStore.LeaderInfo()
+		resp := api.ClusterStatusResponse{
+			Enabled:      true,
+			NodeID:       raftStore.NodeID(),
+			State:        raftStore.State(),
+			IsLeader:     raftStore.IsLeader(),
+			LeaderID:     leaderID,
+			LeaderAddr:   leaderAddr,
+			CommitIndex:  raftStore.CommitIndex(),
+			AppliedIndex: raftStore.AppliedIndex(),
+			DataShards:   config.ErasureDataShards,
+			ParityShards: config.ErasureParityShards,
+		}
+		if err := raftStore.FaultErr(); err != nil {
+			resp.Fault = err.Error()
+		}
+		if raftPeers, err := raftStore.Peers(); err == nil {
+			resp.Peers = make([]api.ClusterPeerStatus, 0, len(raftPeers))
+			for _, rp := range raftPeers {
+				ps := api.ClusterPeerStatus{
+					ID:       rp.ID,
+					RaftAddr: rp.Address,
+					IsSelf:   rp.ID == raftStore.NodeID(),
+					IsLeader: rp.ID == leaderID,
+				}
+				if cfgPeer, ok := peerMeta[rp.ID]; ok {
+					ps.HTTPAddr = cfgPeer.HTTPAddr
+					ps.PeerAddr = cfgPeer.EffectivePeerAddr()
+				}
+				resp.Peers = append(resp.Peers, ps)
+			}
+		}
+		return resp
+	}
 }
 
 func ensureClusterAuthBootstrap(ctx context.Context, raftStore *raftmeta.RaftMetadataStore, authService *auth.Service, logger *slog.Logger) {

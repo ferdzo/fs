@@ -42,6 +42,7 @@ type Handler struct {
 	peerHandler     http.Handler
 	healthCheck     func() error
 	leaderForwarder *LeaderForwarder
+	clusterStatus   func() ClusterStatusResponse
 }
 
 const (
@@ -105,6 +106,12 @@ func (h *Handler) SetHealthCheck(fn func() error) {
 // to the current Raft leader.
 func (h *Handler) SetLeaderForwarder(forwarder *LeaderForwarder) {
 	h.leaderForwarder = forwarder
+}
+
+// SetClusterStatusProvider supplies live cluster status for
+// GET /_admin/v1/cluster/status.
+func (h *Handler) SetClusterStatusProvider(fn func() ClusterStatusResponse) {
+	h.clusterStatus = fn
 }
 
 // s3Recoverer converts handler panics into S3-style XML InternalError
