@@ -43,6 +43,7 @@ type Handler struct {
 	healthCheck     func() error
 	leaderForwarder *LeaderForwarder
 	clusterStatus   func() ClusterStatusResponse
+	clusterHeal     ClusterHealRunner
 }
 
 const (
@@ -112,6 +113,12 @@ func (h *Handler) SetLeaderForwarder(forwarder *LeaderForwarder) {
 // GET /_admin/v1/cluster/status.
 func (h *Handler) SetClusterStatusProvider(fn func() ClusterStatusResponse) {
 	h.clusterStatus = fn
+}
+
+// SetClusterHealer wires POST /_admin/v1/cluster/heal for on-demand cluster
+// shard healing.
+func (h *Handler) SetClusterHealer(fn ClusterHealRunner) {
+	h.clusterHeal = fn
 }
 
 // s3Recoverer converts handler panics into S3-style XML InternalError

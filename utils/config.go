@@ -73,6 +73,12 @@ type Config struct {
 	ClusterPeerTimeout        time.Duration
 	ClusterRaftApplyTimeout   time.Duration
 	ClusterForwardTimeout     time.Duration
+	ClusterHealEnabled        bool
+	ClusterHealInterval       time.Duration
+	ClusterHealStartupDelay   time.Duration
+	ClusterHealWorkers        int
+	ClusterHealRateLimit      int
+	ClusterHealVerify         bool
 }
 
 func NewConfig() *Config {
@@ -123,6 +129,12 @@ func NewConfig() *Config {
 		ClusterPeerTimeout:      time.Duration(envIntRange("FS_CLUSTER_PEER_TIMEOUT_MS", 5000, 100, 60000)) * time.Millisecond,
 		ClusterRaftApplyTimeout: time.Duration(envIntRange("FS_CLUSTER_RAFT_APPLY_TIMEOUT_MS", 10000, 500, 60000)) * time.Millisecond,
 		ClusterForwardTimeout:   time.Duration(envIntRange("FS_CLUSTER_FORWARD_TIMEOUT_SECONDS", 30, 1, 3600)) * time.Second,
+		ClusterHealEnabled:      envBool("FS_CLUSTER_HEAL_ENABLED", true),
+		ClusterHealInterval:     time.Duration(envIntRange("FS_CLUSTER_HEAL_INTERVAL_SECONDS", 300, 1, 86400)) * time.Second,
+		ClusterHealStartupDelay: time.Duration(envIntRange("FS_CLUSTER_HEAL_STARTUP_DELAY_SECONDS", 10, 0, 3600)) * time.Second,
+		ClusterHealWorkers:      envIntRange("FS_CLUSTER_HEAL_WORKERS", 2, 1, 32),
+		ClusterHealRateLimit:    envIntRange("FS_CLUSTER_HEAL_RATE_LIMIT", 20, 0, 10000),
+		ClusterHealVerify:       envBool("FS_CLUSTER_HEAL_VERIFY", false),
 	}
 
 	if config.LogFormat != "json" && config.LogFormat != "text" {

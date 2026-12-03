@@ -71,6 +71,12 @@ Setting `FS_CLUSTER_ENABLED=true` automatically defaults `FS_STORAGE_BACKEND` to
 | `FS_CLUSTER_PEER_TIMEOUT_MS` | No | `5000` | Per-shard peer RPC timeout (`100`–`60000` ms). |
 | `FS_CLUSTER_RAFT_APPLY_TIMEOUT_MS` | No | `10000` | Raft apply/barrier timeout (`500`–`60000` ms). |
 | `FS_CLUSTER_FORWARD_TIMEOUT_SECONDS` | No | `30` | Leader response-header timeout for forwarded requests (`1`–`3600` s; does not bound streaming upload duration). |
+| `FS_CLUSTER_HEAL_ENABLED` | No | `true` | Enables pull-based background local shard healing on every node. |
+| `FS_CLUSTER_HEAL_INTERVAL_SECONDS` | No | `300` | Interval between background heal sweeps (`1`–`86400` s). |
+| `FS_CLUSTER_HEAL_STARTUP_DELAY_SECONDS` | No | `10` | Delay before the initial heal pass on startup (`0`–`3600` s). |
+| `FS_CLUSTER_HEAL_WORKERS` | No | `2` | Max concurrent chunk heal workers per node (`1`–`32`). |
+| `FS_CLUSTER_HEAL_RATE_LIMIT` | No | `20` | Max chunks checked/healed per second (`0` = unlimited, max `10000`). |
+| `FS_CLUSTER_HEAL_VERIFY` | No | `false` | When `true`, reads and CRC-verifies existing local shards during background passes (instead of fast `stat` missing-shard checks). |
 
 ---
 
@@ -96,10 +102,14 @@ for i in 1 2 3; do
 done
 ```
 
-Check cluster status from any node:
+Check cluster status or trigger an on-demand cluster-wide heal pass from any node:
 
 ```bash
 /tmp/fs admin cluster status \
+  --endpoint http://127.0.0.1:2610 \
+  --access-key admin --secret-key supersecret
+
+/tmp/fs admin cluster heal \
   --endpoint http://127.0.0.1:2610 \
   --access-key admin --secret-key supersecret
 ```

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"fs/api"
 	"fs/auth"
+	"fs/cluster/healer"
 	"fs/cluster/raftmeta"
 	"fs/logging"
 	"fs/metadata"
@@ -79,12 +80,14 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 	}
 
 	var (
-		metaStore   service.MetadataStore
-		authStore   auth.Store
-		raftStore   *raftmeta.RaftMetadataStore
-		blobHandler service.ChunkStore
-		peerHandler http.Handler
-		err         error
+		metaStore    service.MetadataStore
+		authStore    auth.Store
+		raftStore    *raftmeta.RaftMetadataStore
+		erasureStore *storage.ErasureStore
+		localSlot    int
+		blobHandler  service.ChunkStore
+		peerHandler  http.Handler
+		err          error
 	)
 
 	if config.ClusterEnabled {
@@ -112,12 +115,13 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 		metaStore = raftStore
 		authStore = raftStore
 
-		blobHandler, peerHandler, err = buildClusterStorage(config)
+		erasureStore, peerHandler, localSlot, err = buildClusterStorage(config)
 		if err != nil {
 			_ = raftStore.Close()
 			logger.Error("failed_to_initialize_cluster_storage", "error", err)
 			return err
 		}
+		blobHandler = erasureStore
 	} else {
 		dbPath := filepath.Join(config.DataPath, "metadata.db")
 		metadataHandler, err := metadata.NewMetadataHandler(dbPath)
@@ -175,6 +179,25 @@ func RunServerWithConfig(ctx context.Context, config *utils.Config) error {
 		}
 		handler.SetLeaderForwarder(forwarder)
 		handler.SetClusterStatusProvider(buildClusterStatusProvider(raftStore, config))
+
+		nodeHealer, err := healer.New(raftStore, erasureStore, healer.Config{
+			LocalSlot:       localSlot,
+			Interval:        config.ClusterHealInterval,
+			StartupDelay:    config.ClusterHealStartupDelay,
+			Workers:         config.ClusterHealWorkers,
+			RateLimitPerSec: float64(config.ClusterHealRateLimit),
+			VerifyLocal:     config.ClusterHealVerify,
+			Logger:          logger,
+		})
+		if err != nil {
+			_ = metaStore.Close()
+			logger.Error("failed_to_initialize_cluster_healer", "error", err)
+			return err
+		}
+		handler.SetClusterHealer(nodeHealer.RunClusterHeal)
+		if config.ClusterHealEnabled {
+			go nodeHealer.Run(ctx)
+		}
 	}
 
 	var peerSrv *http.Server
@@ -257,26 +280,28 @@ func buildStandaloneStorage(config *utils.Config, logger *slog.Logger) (service.
 	}
 }
 
-func buildClusterStorage(config *utils.Config) (service.ChunkStore, http.Handler, error) {
+func buildClusterStorage(config *utils.Config) (*storage.ErasureStore, http.Handler, int, error) {
 	localShardDir := filepath.Join(config.DataPath, "shards")
 	if len(config.ErasurePaths) > 0 {
 		localShardDir = config.ErasurePaths[0]
 	}
 	localTarget, err := storage.NewLocalShardTarget(localShardDir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("init local shard target: %w", err)
+		return nil, nil, -1, fmt.Errorf("init local shard target: %w", err)
 	}
 	peerHandler, err := storage.NewPeerShardHandler(localTarget, storage.PeerServerOptions{
 		ClusterSecret: config.ClusterSecret,
 	})
 	if err != nil {
-		return nil, nil, fmt.Errorf("init peer shard handler: %w", err)
+		return nil, nil, -1, fmt.Errorf("init peer shard handler: %w", err)
 	}
 
 	targets := make([]storage.ShardTarget, len(config.ClusterPeers))
+	localSlot := -1
 	for i, peer := range config.ClusterPeers {
 		if peer.ID == config.ClusterNodeID {
 			targets[i] = localTarget
+			localSlot = i
 			continue
 		}
 		remote, err := storage.NewHTTPPeerTarget(peer.EffectivePeerAddr(), storage.PeerClientOptions{
@@ -284,7 +309,7 @@ func buildClusterStorage(config *utils.Config) (service.ChunkStore, http.Handler
 			Timeout:       config.ClusterPeerTimeout,
 		})
 		if err != nil {
-			return nil, nil, fmt.Errorf("init peer shard target %q: %w", peer.ID, err)
+			return nil, nil, -1, fmt.Errorf("init peer shard target %q: %w", peer.ID, err)
 		}
 		targets[i] = remote
 	}
@@ -300,9 +325,9 @@ func buildClusterStorage(config *utils.Config) (service.ChunkStore, http.Handler
 		AllowDegradedStartup: true,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, -1, err
 	}
-	return store, peerHandler, nil
+	return store, peerHandler, localSlot, nil
 }
 
 func startPeerServer(ctx context.Context, addr string, peerHandler http.Handler, logger *slog.Logger) (*http.Server, error) {

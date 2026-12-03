@@ -1123,6 +1123,89 @@ func (es *ErasureStore) HealChunk(chunkID string) (HealChunkResult, error) {
 	return res, nil
 }
 
+// LocalSlotHealStatus reports the outcome of checking and optionally repairing
+// a single local shard slot.
+type LocalSlotHealStatus string
+
+const (
+	LocalSlotHealthy       LocalSlotHealStatus = "healthy"
+	LocalSlotHealed        LocalSlotHealStatus = "healed"
+	LocalSlotUnrecoverable LocalSlotHealStatus = "unrecoverable"
+)
+
+// HealLocalSlot inspects only localSlot for chunkID (avoiding peer RPCs when
+// the local shard is already intact). If missing or corrupt, it pulls shards
+// from the remaining peer targets, reconstructs localSlot via Reed-Solomon,
+// and writes the repaired shard frame to localSlot.
+func (es *ErasureStore) HealLocalSlot(ctx context.Context, chunkID string, localSlot int, verifyLocal bool) (LocalSlotHealStatus, error) {
+	if localSlot < 0 || localSlot >= es.totalShards {
+		return "", fmt.Errorf("invalid local slot %d (total shards %d)", localSlot, es.totalShards)
+	}
+	if !isValidChunkID(chunkID) {
+		return "", fmt.Errorf("invalid chunk ID %q", chunkID)
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = es.opContext()
+		defer cancel()
+	}
+
+	// Fast local check: avoid any peer network traffic when local shard is healthy.
+	localTarget := es.targets[localSlot]
+	var localRes shardReadResult
+	if verifyLocal {
+		localRes = readAndVerifyShardFromTarget(ctx, localTarget, chunkID, localSlot, es.dataShards, es.parityShards)
+		if localRes.status == shardOK {
+			return LocalSlotHealthy, nil
+		}
+	} else {
+		_, exists, err := localTarget.StatShard(ctx, chunkID, localSlot)
+		if err == nil && exists {
+			return LocalSlotHealthy, nil
+		}
+		if err != nil {
+			localRes = shardReadResult{index: localSlot, status: shardIOError, err: err}
+		} else {
+			localRes = shardReadResult{index: localSlot, status: shardMissing, err: ErrShardNotFound}
+		}
+	}
+
+	// Local shard is missing or corrupt: pull remaining slots from peers.
+	results := make([]shardReadResult, es.totalShards)
+	results[localSlot] = localRes
+	var wg sync.WaitGroup
+	for i := range es.totalShards {
+		if i == localSlot {
+			continue
+		}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			readCtx, cancel := context.WithTimeout(ctx, es.reqTimeout)
+			defer cancel()
+			results[idx] = readAndVerifyShardFromTarget(readCtx, es.targets[idx], chunkID, idx, es.dataShards, es.parityShards)
+		}(i)
+	}
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+
+	_, shards, origSize, err := reconstructChunkFromResults(es.encoder, es.dataShards, es.parityShards, chunkID, results)
+	if err != nil {
+		return LocalSlotUnrecoverable, err
+	}
+
+	frame := encodeShardFrame(es.dataShards, es.parityShards, localSlot, origSize, shards[localSlot])
+	writeCtx, cancel := context.WithTimeout(ctx, es.reqTimeout)
+	defer cancel()
+	if err := localTarget.PutShard(writeCtx, chunkID, localSlot, frame); err != nil {
+		return "", fmt.Errorf("write healed local shard slot %d for %s: %w", localSlot, chunkID, err)
+	}
+	return LocalSlotHealed, nil
+}
+
 // ScrubAndHeal checks chunkIDs (or all discovered chunks when chunkIDs
 // is nil/empty), optionally repairs degraded chunks, and returns a summary.
 func (es *ErasureStore) ScrubAndHeal(repair bool, chunkIDs []string) (*ScrubReport, error) {

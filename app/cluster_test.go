@@ -762,3 +762,185 @@ func TestThreeNodeClusterSignedForwardingAndLeaderFailover(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 }
+
+func countShardFiles(root string) int {
+	count := 0
+	_ = filepath.WalkDir(filepath.Join(root, "shards", "blobs"), func(_ string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			count++
+		}
+		return nil
+	})
+	return count
+}
+
+func TestThreeNodeClusterBackgroundNodeHealAndAdminHeal(t *testing.T) {
+	const (
+		secret    = "bg-heal-secret"
+		accessKey = "HEALADMIN"
+		secretKey = "HEALADMINSECRET123"
+		region    = "us-east-1"
+	)
+	masterKey := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0x33}, 32))
+
+	allPorts, releasePorts := reserveUniqueTCPPorts(t, 6)
+	httpPorts := allPorts[0:3]
+	raftPorts := allPorts[3:6]
+	peers := make([]utils.ClusterPeer, 3)
+	dataDirs := make([]string, 3)
+	for i := range 3 {
+		peers[i] = utils.ClusterPeer{
+			ID:       fmt.Sprintf("node-%d", i+1),
+			HTTPAddr: fmt.Sprintf("http://127.0.0.1:%d", httpPorts[i]),
+			RaftAddr: fmt.Sprintf("127.0.0.1:%d", raftPorts[i]),
+		}
+		dataDirs[i] = filepath.Join(t.TempDir(), peers[i].ID)
+	}
+
+	releasePorts()
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 3)
+	for i := range 3 {
+		cfg := &utils.Config{
+			DataPath:                  dataDirs[i],
+			Address:                   "127.0.0.1",
+			Port:                      httpPorts[i],
+			MetricsPort:               0,
+			ChunkSize:                 32 * 1024,
+			MaxObjectUploadBytes:      64 * 1024 * 1024,
+			LogLevel:                  "error",
+			LogFormat:                 "text",
+			AuditLog:                  false,
+			BodyReadTimeoutSeconds:    30,
+			GcInterval:                time.Hour,
+			GcEnabled:                 false,
+			MultipartCleanupRetention: time.Hour,
+			AuthEnabled:               true,
+			AuthRegion:                region,
+			AuthSkew:                  5 * time.Minute,
+			AuthMaxPresign:            time.Hour,
+			AuthMasterKey:             masterKey,
+			AuthBootstrapAccessKey:    accessKey,
+			AuthBootstrapSecretKey:    secretKey,
+			AdminAPIEnabled:           true,
+			StorageBackend:            "erasure",
+			ErasureDataShards:         2,
+			ErasureParityShards:       1,
+			ErasureAutoHeal:           false, // Verify background healer, NOT GET AutoHeal!
+			ClusterEnabled:            true,
+			ClusterNodeID:             peers[i].ID,
+			ClusterSecret:             secret,
+			ClusterRaftBind:           peers[i].RaftAddr,
+			ClusterBootstrap:          true,
+			ClusterPeers:              peers,
+			ClusterPeerTimeout:        5 * time.Second,
+			ClusterRaftApplyTimeout:   5 * time.Second,
+			ClusterHealEnabled:        true,
+			ClusterHealStartupDelay:   50 * time.Millisecond,
+			ClusterHealInterval:       150 * time.Millisecond,
+			ClusterHealWorkers:        2,
+			ClusterHealRateLimit:      0,
+		}
+		go func(c *utils.Config) {
+			errCh <- app.RunServerWithConfig(ctx, c)
+		}(cfg)
+	}
+	t.Cleanup(func() {
+		cancel()
+		for range 3 {
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Errorf("cluster node exited with error: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Error("timed out waiting for cluster node shutdown")
+			}
+		}
+	})
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		req, _ := http.NewRequest(http.MethodPut, peers[0].HTTPAddr+"/heal-bkt", nil)
+		signTestS3Request(req, nil, accessKey, secretKey, region, time.Now())
+		resp, err := client.Do(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for bucket creation")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// Upload 3 multi-chunk objects (each >32 KiB -> 2 chunks each = 6 shards per node).
+	for i := range 3 {
+		body := bytes.Repeat([]byte{byte('0' + i)}, 40*1024)
+		req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/heal-bkt/obj-%d.bin", peers[1].HTTPAddr, i), bytes.NewReader(body))
+		signTestS3Request(req, body, accessKey, secretKey, region, time.Now())
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("PUT obj-%d: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT obj-%d status = %d, want 200", i, resp.StatusCode)
+		}
+	}
+
+	wantShards := countShardFiles(dataDirs[0])
+	if wantShards < 6 {
+		t.Fatalf("expected >= 6 shards on node-1, got %d", wantShards)
+	}
+
+	// Wipe node-2's shards completely (no S3 GET issued!) and verify node-2's
+	// pull-based background healer automatically restores every missing shard.
+	if err := os.RemoveAll(filepath.Join(dataDirs[1], "shards", "blobs")); err != nil {
+		t.Fatalf("wipe node-2 shards: %v", err)
+	}
+	if got := countShardFiles(dataDirs[1]); got != 0 {
+		t.Fatalf("node-2 shards after wipe = %d, want 0", got)
+	}
+
+	healDeadline := time.Now().Add(8 * time.Second)
+	for countShardFiles(dataDirs[1]) < wantShards {
+		if time.Now().After(healDeadline) {
+			t.Fatalf("timed out waiting for node-2 background healer: got %d/%d shards",
+				countShardFiles(dataDirs[1]), wantShards)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Wipe node-3's shards and trigger on-demand POST /_admin/v1/cluster/heal via node-2.
+	if err := os.RemoveAll(filepath.Join(dataDirs[2], "shards", "blobs")); err != nil {
+		t.Fatalf("wipe node-3 shards: %v", err)
+	}
+	healReq, _ := http.NewRequest(http.MethodPost, peers[1].HTTPAddr+"/_admin/v1/cluster/heal", nil)
+	signTestS3Request(healReq, nil, accessKey, secretKey, region, time.Now())
+	healResp, err := client.Do(healReq)
+	if err != nil {
+		t.Fatalf("POST /_admin/v1/cluster/heal: %v", err)
+	}
+	var healReport struct {
+		Scope   string `json:"scope"`
+		Checked int    `json:"checked"`
+		Healed  int    `json:"healed"`
+	}
+	decErr := json.NewDecoder(healResp.Body).Decode(&healReport)
+	_ = healResp.Body.Close()
+	if healResp.StatusCode != http.StatusOK || decErr != nil {
+		t.Fatalf("POST /_admin/v1/cluster/heal: status=%d err=%v", healResp.StatusCode, decErr)
+	}
+	if healReport.Scope != "cluster" || healReport.Checked < wantShards {
+		t.Fatalf("unexpected admin cluster heal report: %+v", healReport)
+	}
+	if got := countShardFiles(dataDirs[2]); got < wantShards {
+		t.Fatalf("node-3 shards after admin heal = %d, want >= %d", got, wantShards)
+	}
+}
