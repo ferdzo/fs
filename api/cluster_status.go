@@ -1,6 +1,10 @@
 package api
 
-import "net/http"
+import (
+	"context"
+	"fs/cluster/healer"
+	"net/http"
+)
 
 // ClusterPeerStatus describes one peer in the Raft cluster configuration.
 type ClusterPeerStatus struct {
@@ -44,3 +48,22 @@ func (h *Handler) handleAdminClusterStatus(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, http.StatusOK, h.clusterStatus())
 }
+
+func (h *Handler) handleAdminClusterHeal(w http.ResponseWriter, r *http.Request) {
+	if !h.requireBootstrapAdmin(w, r) {
+		return
+	}
+	if h.clusterHeal == nil {
+		writeAdminError(w, r, http.StatusBadRequest, "ClusterNotEnabled", "cluster healing is only available in cluster mode")
+		return
+	}
+	report, err := h.clusterHeal(r.Context())
+	if err != nil {
+		writeAdminError(w, r, http.StatusInternalServerError, "InternalError", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+// ClusterHealRunner triggers a bounded cluster-wide heal pass.
+type ClusterHealRunner func(ctx context.Context) (*healer.Report, error)

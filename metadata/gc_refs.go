@@ -286,3 +286,23 @@ func (h *MetadataHandler) RemoveGCQueueEntries(chunkIDs []string) error {
 		return nil
 	})
 }
+
+// ListReferencedChunks returns all chunk IDs currently referenced (refcount > 0)
+// in the local metadata database.
+func (h *MetadataHandler) ListReferencedChunks() ([]string, error) {
+	var chunkIDs []string
+	err := h.view(func(tx *bbolt.Tx) error {
+		refs := tx.Bucket(chunkRefIndex)
+		if refs == nil {
+			return nil
+		}
+		cursor := refs.Cursor()
+		for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
+			if len(v) == 8 && binary.BigEndian.Uint64(v) > 0 {
+				chunkIDs = append(chunkIDs, string(k))
+			}
+		}
+		return nil
+	})
+	return chunkIDs, err
+}

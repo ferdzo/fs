@@ -96,3 +96,58 @@ func TestAdminClusterStatusCommand(t *testing.T) {
 		t.Fatalf("unexpected decoded JSON status: %+v", decoded)
 	}
 }
+
+func TestAdminClusterHealCommand(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/_admin/v1/cluster/heal" {
+			http.NotFound(w, r)
+			return
+		}
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "AWS4-HMAC-SHA256 ") {
+			http.Error(w, "missing sigv4", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(adminClusterHealResponse{
+			Scope:      "cluster",
+			Checked:    12,
+			Healthy:    10,
+			Healed:     2,
+			DurationMs: 45,
+		})
+	}))
+	defer srv.Close()
+
+	runHeal := func(asJSON bool) string {
+		t.Helper()
+		opts := &adminOptions{
+			Endpoint:  srv.URL,
+			Region:    "us-east-1",
+			AccessKey: "root",
+			SecretKey: "secret",
+			JSON:      asJSON,
+		}
+		cmd := newAdminClusterHealCommand(opts)
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("Execute(json=%v): %v", asJSON, err)
+		}
+		return out.String()
+	}
+
+	textOut := runHeal(false)
+	if !strings.Contains(textOut, "heal (cluster): checked=12 healthy=10 healed=2") {
+		t.Fatalf("unexpected text output: %q", textOut)
+	}
+
+	jsonOut := runHeal(true)
+	var decoded adminClusterHealResponse
+	if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+		t.Fatalf("unmarshal json output: %v", err)
+	}
+	if decoded.Scope != "cluster" || decoded.Checked != 12 || decoded.Healed != 2 {
+		t.Fatalf("unexpected decoded JSON heal report: %+v", decoded)
+	}
+}

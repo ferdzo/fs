@@ -527,6 +527,21 @@ func (s *RaftMetadataStore) LocalChunkRefCount(chunkID string) (uint64, error) {
 	return s.fsm.handler.ChunkRefCount(chunkID)
 }
 
+// LocalReferencedChunks returns all live referenced chunk IDs from this node's
+// local replicated metadata DB without requiring Raft leadership. Intended for
+// pull-based background node healing.
+func (s *RaftMetadataStore) LocalReferencedChunks() ([]string, error) {
+	if err := s.checkAvailable(); err != nil {
+		return nil, err
+	}
+	s.fsm.mu.RLock()
+	defer s.fsm.mu.RUnlock()
+	if err := s.checkAvailable(); err != nil {
+		return nil, err
+	}
+	return s.fsm.handler.ListReferencedChunks()
+}
+
 // --- service.MetadataStore implementation ---
 
 func (s *RaftMetadataStore) CreateBucket(bucketName string, createdAt time.Time) error {

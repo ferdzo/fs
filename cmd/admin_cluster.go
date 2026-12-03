@@ -17,7 +17,32 @@ func newAdminClusterCommand(opts *adminOptions) *cobra.Command {
 		},
 	}
 	cmd.AddCommand(newAdminClusterStatusCommand(opts))
+	cmd.AddCommand(newAdminClusterHealCommand(opts))
 	return cmd
+}
+
+func newAdminClusterHealCommand(opts *adminOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "heal",
+		Short: "Trigger a bounded cluster-wide shard heal pass on the Raft leader",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := newAdminAPIClient(opts, true)
+			if err != nil {
+				return err
+			}
+			report, err := client.ClusterHeal(context.Background())
+			if err != nil {
+				return err
+			}
+			if opts.JSON {
+				return writeJSON(cmd.OutOrStdout(), report)
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(),
+				"heal (%s): checked=%d healthy=%d healed=%d unrecoverable=%d errors=%d duration=%dms\n",
+				report.Scope, report.Checked, report.Healthy, report.Healed, report.Unrecoverable, report.Errors, report.DurationMs)
+			return err
+		},
+	}
 }
 
 func newAdminClusterStatusCommand(opts *adminOptions) *cobra.Command {

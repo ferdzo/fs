@@ -93,6 +93,16 @@ type adminClusterStatusResponse struct {
 	Peers           []adminClusterPeerStatus `json:"peers,omitempty"`
 }
 
+type adminClusterHealResponse struct {
+	Scope         string `json:"scope"`
+	Checked       int    `json:"checked"`
+	Healthy       int    `json:"healthy"`
+	Healed        int    `json:"healed"`
+	Unrecoverable int    `json:"unrecoverable"`
+	Errors        int    `json:"errors"`
+	DurationMs    int64  `json:"durationMs"`
+}
+
 type adminAPIError struct {
 	StatusCode int
 	Code       string
@@ -156,6 +166,14 @@ func (c *adminAPIClient) CreateUser(ctx context.Context, request createUserReque
 func (c *adminAPIClient) ClusterStatus(ctx context.Context) (*adminClusterStatusResponse, error) {
 	var out adminClusterStatusResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/_admin/v1/cluster/status", nil, nil, &out, http.StatusOK); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *adminAPIClient) ClusterHeal(ctx context.Context) (*adminClusterHealResponse, error) {
+	var out adminClusterHealResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/_admin/v1/cluster/heal", nil, nil, &out, http.StatusOK); err != nil {
 		return nil, err
 	}
 	return &out, nil

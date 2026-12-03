@@ -65,6 +65,7 @@ Storage & Clustering:
 
 Admin API (JSON):
 - `GET /_admin/v1/cluster/status`
+- `POST /_admin/v1/cluster/heal`
 - `POST /_admin/v1/gc`
 - `POST /_admin/v1/users`
 - `GET /_admin/v1/users`
@@ -145,6 +146,7 @@ Admin CLI:
 - `fs admin erasure heal --paths /mnt/d0,/mnt/d1,...`
 - `fs admin erasure recover --paths /mnt/d0,/mnt/d4,... --metadata-db /var/lib/fs/metadata.db --bucket <b> --key <k> --out <file>`
 - `fs admin cluster status`
+- `fs admin cluster heal`
 - `fs admin diag health`
 - `fs admin diag version`
 
